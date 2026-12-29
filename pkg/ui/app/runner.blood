@@ -697,6 +697,70 @@ pub fn Runner.window<WinId: std.Eq, Msg>(r: ui.app.Runner<WinId, Msg>, id: WinId
     }
 }
 
+/// Current scroll offset, viewport and content extents for vertical `Scroll` node `node`.
+@budget(max_heap_allocs: 0)
+pub fn Runner.scroll_metrics<WinId: std.Eq, Msg>(r: ui.app.Runner<WinId, Msg>, id: WinId, node: ui.Id) -> ui.ScrollMetrics {
+    match find_live(r, id) {
+        .Some(ix) => ui.Scene.scroll_metrics(r.live[ix].session.scene, node)
+        .None => ui.ScrollMetrics.zero()
+    }
+}
+
+/// Scrolls vertical scroll node `node` in window `id` directly to absolute offset `y`.
+/// Returns true when the offset changed (and the window was invalidated).
+@budget(max_heap_allocs: 0)
+pub fn Runner.scroll_to<WinId: std.Eq, Msg>(mut r: ui.app.Runner<WinId, Msg>, id: WinId, node: ui.Id, y: f32) -> bool {
+    match find_live(r, id) {
+        .Some(ix) => {
+            let moved = ui.Scene.scroll_to(mut r.live[ix].session.scene, node, y)
+            if moved { r.live[ix].session.invalidate() }
+            moved
+        }
+        .None => false
+    }
+}
+
+/// Smoothly scrolls vertical scroll node `node` in window `id` to offset `y` using `spring`.
+/// Returns true when a scroll motion is running (and the window was invalidated).
+@budget(max_heap_allocs: 0)
+pub fn Runner.scroll_to_smooth<WinId: std.Eq, Msg>(mut r: ui.app.Runner<WinId, Msg>, id: WinId, node: ui.Id, y: f32, spring: ui.motion.Spring) -> bool {
+    match find_live(r, id) {
+        .Some(ix) => {
+            let moved = ui.Scene.scroll_to_smooth(mut r.live[ix].session.scene, node, y, spring)
+            if moved { r.live[ix].session.invalidate() }
+            moved
+        }
+        .None => false
+    }
+}
+
+/// Whether vertical scroll node `node` in window `id` is still settling.
+@budget(max_heap_allocs: 0)
+pub fn Runner.scroll_busy<WinId: std.Eq, Msg>(r: ui.app.Runner<WinId, Msg>, id: WinId, node: ui.Id) -> bool {
+    match find_live(r, id) {
+        .Some(ix) => ui.Scene.scroll_busy(r.live[ix].session.scene, node)
+        .None => false
+    }
+}
+
+/// Presented window-space rect of live node `node`, or `.None` when absent.
+@budget(max_heap_allocs: 0)
+pub fn Runner.rect_of<WinId: std.Eq, Msg>(r: ui.app.Runner<WinId, Msg>, id: WinId, node: ui.Id) -> Option<ui.Rect> {
+    match find_live(r, id) {
+        .Some(ix) => ui.Scene.rect_of(r.live[ix].session.scene, node)
+        .None => .None
+    }
+}
+
+/// Current logical viewport size of window `id`.
+@budget(max_heap_allocs: 0)
+pub fn Runner.viewport<WinId: std.Eq, Msg>(r: ui.app.Runner<WinId, Msg>, id: WinId) -> ui.Size {
+    match find_live(r, id) {
+        .Some(ix) => ui.Scene.vp(r.live[ix].session.scene)
+        .None => ui.Size { w: 0.0, h: 0.0 }
+    }
+}
+
 @budget(max_heap_allocs: 0)
 priv fn find_live_seq<WinId, Msg>(r: ui.app.Runner<WinId, Msg>, seq: u64) -> Option<u64> {
     let i: u64 = 0u64

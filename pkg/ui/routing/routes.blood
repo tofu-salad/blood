@@ -295,8 +295,8 @@ fn push_field(mut r: Routing, target: ui.authority.Target, decl: Decl, laid: Lai
             let i = f.node.to_u64()
             let at = if i < shown.presented.len() { shown.presented[i] } else { ui.Rect.zero() }
             let st = if i < shown.style.len() { shown.style[i] } else { decl.style_of(i) }
-            let text_rect = button_text_rect_in(at, st.pad, laid.is_cell_medium())
             let font = if i < decl.font.len() { decl.font[i] } else { ui.Font.body() }
+            let text_rect = field_text_rect_in(at, st.pad, laid.is_cell_medium(), font)
             let (slide_dx, slide_min_w) = field_slide_info(shown, i, mut slide)
             r.staged.fields.push(DisplayedField {
                 target

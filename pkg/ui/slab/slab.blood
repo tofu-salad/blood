@@ -760,6 +760,8 @@ pub struct Shown {
     priv field_scroll: Option<(ui.Id, f32)> = .None
     /// Reserved simultaneous ghost capacity (`cap` live + `cap` ghosts = `2 * cap` rows).
     ghost_cap: u64
+    /// Visible scrollbar overlays computed from each overflowing `Scroll` node's offset.
+    scrollbars: Vec<ui.engine.Scrollbar> = []
 }
 
 pub fn Shown.new(cap: u64) -> ui.engine.Shown {
@@ -791,6 +793,7 @@ pub fn Shown.new(cap: u64) -> ui.engine.Shown {
         field_text: Vec.with_capacity<u8>(sub_cap(cap, 512u64, cap * 16u64))
         exiting_from: 0u32
         ghost_cap: cap
+        scrollbars: Vec.with_capacity<ui.engine.Scrollbar>(8u64)
     }
 }
 
@@ -909,6 +912,7 @@ pub fn Shown.clear(mut s: ui.engine.Shown) {
     s.field_slides.clear()
     s.field_paints.clear()
     s.field_text.clear()
+    s.scrollbars.clear()
     s.fade_texts.clear()
     s.fade_icons.clear()
     s.fade_images.clear()
@@ -1047,6 +1051,24 @@ pub struct Hit {
     blocks: bool = false
     clip: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
     clip_radii: ui.CornerRadii = ui.CornerRadii {}
+}
+
+/// A visible scrollbar overlay for one overflowing vertical `Scroll` node.
+@derive(Eq, Copy)
+pub struct Scrollbar {
+    id: ui.Id
+    /// Full interactive track rect in window points (wider than the painted thumb).
+    track: ui.Rect
+    /// Painted thumb rect in window points.
+    thumb: ui.Rect
+    /// Clip inherited from the scroll viewport and its ancestors.
+    clip: ui.Rect
+    /// Maximum vertical scroll offset in points.
+    max: f32
+    /// True for the style-driven overlay scrollbar (flat 6 px pill thumb, right edge inset).
+    overlay: bool = false
+    /// Painted opacity of the thumb (and whether the hit track exists at all).
+    alpha: f32 = 1.0
 }
 
 /// A filled rect: a container's background or a button, with its clip, state bits and opacity.

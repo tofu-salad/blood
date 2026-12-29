@@ -46,6 +46,18 @@ pub struct ScrollAt {
 @derive(Copy, Eq)
 priv enum ScrollKind { Scroll, ListResidual }
 
+/// Active thumb drag on scroll view `id`: the track's vertical span, the thumb height and max
+/// scroll offset captured at press time, and where inside the thumb the pointer grabbed.
+@derive(Copy, Eq, Show)
+pub struct ScrollGrip {
+    id: ui.Id
+    track_y: f32
+    track_h: f32
+    thumb_h: f32
+    max: f32
+    grab: f32
+}
+
 /// Active pointer-drag gesture latched on `Input.Down`, capturing the owner and start geometry.
 @derive(Copy, Eq)
 pub struct DragGrip {
@@ -177,6 +189,7 @@ pub struct Ephemera {
     /// Deferred touch-down target on a plain text field held until tap release.
     held_field_tap: Option<ui.authority.Pick> = .None
     drag: Option<ui.engine.DragGrip> = .None
+    scroll_grip: Option<ui.engine.ScrollGrip> = .None
     input_grip: Option<ui.engine.InputGrip> = .None
     input_hover: Option<ui.engine.InputTarget> = .None
     input_ancestors: Vec<ui.engine.InputTarget> = []
@@ -331,6 +344,7 @@ fn Ephemera.tracks_input(e: Ephemera, target: InputTarget) -> bool {
 @budget(max_heap_allocs: 0)
 pub fn Ephemera.clear_input_state(mut e: ui.engine.Ephemera) {
     e.input_grip = .None
+    e.scroll_grip = .None
     e.input_hover = .None
     e.input_ancestors.clear()
     e.input_focused = .None
@@ -602,6 +616,28 @@ pub fn Ephemera.set_list_scroll(mut e: ui.engine.Ephemera, id: ui.Id, y: f32, t_
 pub fn Ephemera.scroll_by(mut e: ui.engine.Ephemera, id: ui.Id, dy: f32, most: f32, t_ns: u64) -> bool {
     if !std.f32.is_finite(dy) { return false }
     let to = ui.engine.clamp(e.scroll_at(id, t_ns).x + dy, ui.nonneg_f32(most))
+    scroll_set(mut e, id, ui.engine.Sprung.rest(to), .Scroll, t_ns)
+}
+
+/// A mouse wheel with an optional smoothing spring. A new notch retargets from the currently
+/// shown pose and velocity so rapid wheel input stays continuous.
+@budget(max_heap_allocs: 0)
+pub fn Ephemera.scroll_by_spring(mut e: ui.engine.Ephemera, id: ui.Id, dy: f32, most: f32, t_ns: u64, spring: Option<motion.Spring>) -> bool {
+    if !std.f32.is_finite(dy) { return false }
+    let from = e.scroll_at(id, t_ns)
+    let to = ui.engine.clamp(from.x + dy, ui.nonneg_f32(most))
+    let y = match spring {
+        .Some(_) => ui.engine.Sprung.from(spring, from, to, t_ns, 0.01),
+        .None => ui.engine.Sprung.rest(to),
+    }
+    scroll_set(mut e, id, y, .Scroll, t_ns)
+}
+
+/// Moves scroll view `id` directly to absolute offset `y`, clamped to `0..most`.
+@budget(max_heap_allocs: 0)
+pub fn Ephemera.scroll_to(mut e: ui.engine.Ephemera, id: ui.Id, y: f32, most: f32, t_ns: u64) -> bool {
+    if !std.f32.is_finite(y) { return false }
+    let to = ui.engine.clamp(y, ui.nonneg_f32(most))
     scroll_set(mut e, id, ui.engine.Sprung.rest(to), .Scroll, t_ns)
 }
 

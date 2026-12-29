@@ -910,6 +910,86 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
     }
     shown.has_hover_effects = any_hover_fx
     shown.has_state_opacity = any_state_opacity
+    for i in 0..n {
+        if !(decl.kind[i] is ui.engine.Kind.Scroll) { continue }
+        if shown.style[i].hide_scrollbar { continue }
+        if i >= shown.id.len() || shown.id[i] != decl.id[i] { continue }
+        let r = shown.presented[i]
+        if !(r.w > 16.0 && r.h > 16.0) { continue }
+        let pad = ui.nonneg_f32(shown.style[i].border_w)
+        let view = ui.Rect {
+            x: r.x + pad
+            y: r.y + pad
+            w: ui.nonneg_f32(r.w - 2.0 * pad)
+            h: ui.nonneg_f32(r.h - 2.0 * pad)
+        }
+        if !(view.w > 16.0 && view.h > 8.0) { continue }
+        let view_h = ui.engine.scroll_viewport_h(decl, i, laid.target[i])
+        let extent = ui.engine.content_h_laid(decl, i, laid.target)
+        if !(view_h > 0.0) || !(extent > view_h + 0.5) { continue }
+        let max = ui.nonneg_f32(extent - view_h)
+        let off = ui.engine.clamp(eph.scroll_at(decl.id[i], t_ns).x, max)
+        let style = shown.style[i]
+        let overlay = style.scrollbar_overlay
+        let alpha = if overlay { ui.clamp01(style.scrollbar_opacity) } else { 1.0 }
+        if alpha <= 0.004 { continue }
+        let clip = clip_to(shown.clip[i], view)
+        if !(clip.w > 0.0 && clip.h > 0.0) { continue }
+        if overlay {
+            // Mockup `.scrollbar`: 6 px gold pill, 5 px from the right edge, 12 px track inset,
+            // 32 px minimum height; hit strip flush with the right edge (grip hit adds ±4 px).
+            let track_y = view.y + 12.0
+            let track_h = ui.nonneg_f32(view.h - 24.0)
+            if !(track_h > 8.0) { continue }
+            let frac = ui.engine.clamp(view_h / extent, 1.0)
+            let thumb_h_raw = track_h * frac
+            let thumb_h = if thumb_h_raw < 32.0 { if 32.0 > track_h { track_h } else { 32.0 } } else if thumb_h_raw > track_h { track_h } else { thumb_h_raw }
+            let range = track_h - thumb_h
+            let t = if max > 0.0 { ui.engine.clamp(off / max, 1.0) } else { 0.0 }
+            let thumb_y = track_y + range * t
+            let track = ui.Rect { x: view.x + view.w - 18.0, y: track_y, w: 14.0, h: track_h }
+            let thumb = ui.Rect { x: view.x + view.w - 5.0 - 6.0, y: thumb_y, w: 6.0, h: thumb_h }
+            shown.scrollbars.push(ui.engine.Scrollbar {
+                id: decl.id[i]
+                track
+                thumb
+                clip
+                max
+                overlay: true
+                alpha
+            })
+        } else {
+            // Gutter hit track outside content; the painted thumb is a thin crimson line.
+            let track_w: f32 = ui.engine.SCROLLBAR_GUTTER - 2.0
+            let track_x = view.x + view.w - track_w - 2.0
+            let track_y = view.y + 2.0
+            let track_h = ui.nonneg_f32(view.h - 4.0)
+            if !(track_h > 8.0) { continue }
+            let frac = ui.engine.clamp(view_h / extent, 1.0)
+            let thumb_h_raw = track_h * frac
+            let thumb_h = if thumb_h_raw < 40.0 { 40.0 } else if thumb_h_raw > track_h { track_h } else { thumb_h_raw }
+            let range = track_h - thumb_h
+            let t = if max > 0.0 { ui.engine.clamp(off / max, 1.0) } else { 0.0 }
+            let thumb_y = track_y + range * t
+            let track = ui.Rect { x: track_x, y: track_y, w: track_w, h: track_h }
+            let thumb_w: f32 = 2.0
+            let thumb = ui.Rect {
+                x: track_x + (track_w - thumb_w) * 0.5
+                y: thumb_y
+                w: thumb_w
+                h: thumb_h
+            }
+            shown.scrollbars.push(ui.engine.Scrollbar {
+                id: decl.id[i]
+                track
+                thumb
+                clip
+                max
+                overlay: false
+                alpha: 1.0
+            })
+        }
+    }
     for s in decl.shares { shown.tags.push(s) }
     ui.engine.hand_off(decl, motion, t_ns, mut shown)
     ui.engine.keep_ghosts(decl, prev, mut motion, animate, t_ns, mut shown)

@@ -11,6 +11,8 @@ pub const BUTTON_PAD_X: f32 = 8.0
 pub const BUTTON_PAD_Y: f32 = 4.0
 /// Vertical chrome inset for a multiline editor field (16 pt body line + 2 * 9 pt = 34 pt single-line floor).
 pub const FIELD_PAD_Y: f32 = 9.0
+/// Right-side gutter reserved outside scroll content for the standard scrollbar.
+pub const SCROLLBAR_GUTTER: f32 = 20.0
 
 /// Horizontal and vertical room a button keeps around its label in cell-based (terminal) media.
 pub const CELL_BUTTON_PAD_X: f32 = 1.0
@@ -198,6 +200,20 @@ fn button_text_rect_in(at: ui.Rect, pad: ui.Insets, cell: bool) -> ui.Rect {
 fn editor_text_rect_in(at: ui.Rect, pad: ui.Insets, cell: bool) -> ui.Rect {
     if cell { text_rect_with_default(at, pad, CELL_BUTTON_PAD_X, CELL_BUTTON_PAD_Y) }
     else { text_rect_with_default(at, pad, BUTTON_PAD_X, FIELD_PAD_Y) }
+}
+
+/// Inner rect for a single-line field's text and caret: same horizontal padding as a button
+/// text rect, but vertically centered in a one-line box (font size * 1.5) when a fixed-height
+/// field leaves extra room. Oversized content rects would otherwise take the wrapped-text path.
+pub fn field_text_rect_in(at: ui.Rect, pad: ui.Insets, cell: bool, font: ui.Font) -> ui.Rect {
+    let base = button_text_rect_in(at, pad, cell)
+    let pt = font.effective_pt()
+    let line_h = pt * 1.5
+    if pt > 0.0 && std.f32.is_finite(line_h) && base.h > line_h {
+        ui.Rect.new(base.x, base.y + (base.h - line_h) * 0.5, base.w, line_h)
+    } else {
+        base
+    }
 }
 
 /// Match the custom label insets used by button measurement. A trailing accessory
@@ -614,7 +630,15 @@ priv fn fit_w<T: ui.engine.TextSystem>(decl: ui.engine.Decl, widths: Vec<ui.Sizi
             let cap = if text_trim == ui.TextTrim.Cap && ink.cap > 0.0 && !cell && !is_field { ink.cap } else { 0.0 }
             laid.cap[i] = cap
             laid.line_h[i] = if cap == 0.0 && !is_ml && !cell { ink.h } else { 0.0 }
-            laid.base[i] = pt + if cap > 0.0 { (ui.nonneg_f32(nat_h - pt - pb) + cap) * 0.5 } else { ink.base }
+            // Single-line fields in a fixed-height box center their ink in any leftover vertical
+            // space, so callers never have to hand-tune top/bottom padding per input height.
+            let field_center = if is_field && !is_ml {
+                let spare = nat_h - pt - pb - ui.nonneg_f32(ink.h)
+                if spare > 0.0 { spare * 0.5 } else { 0.0 }
+            } else {
+                0.0
+            }
+            laid.base[i] = pt + field_center + if cap > 0.0 { (ui.nonneg_f32(nat_h - pt - pb) + cap) * 0.5 } else { ink.base }
             ink.w + ui.nonneg_f32(bp.left) + ui.nonneg_f32(bp.right)
         }
         ui.engine.Kind.Spacer | ui.engine.Kind.Icon | ui.engine.Kind.Surface { slot: _ } => {
@@ -873,7 +897,15 @@ priv fn grow_w<T: ui.engine.TextSystem>(decl: ui.engine.Decl, widths: Vec<ui.Siz
             let room = if unnarrowed && px > 0.0 { more(inner_w, widest(decl, i, laid)) } else { inner_w }
             stretch_w(decl, widths, i, x0, room, align, mut laid)
         }
-        ui.engine.Kind.Scroll | ui.engine.Kind.List { at: _ } | ui.engine.Kind.Stack => {
+        ui.engine.Kind.Scroll => {
+            let sb_style = decl.styles[decl.style[i].to_u64()]
+            // Overlay scrollbars float over the content: no gutter is reserved.
+            let gutter = if sb_style.hide_scrollbar || sb_style.scrollbar_overlay { 0.0 } else { ui.engine.SCROLLBAR_GUTTER }
+            let raw_room = if unnarrowed && px > 0.0 { more(inner_w, widest(decl, i, laid)) } else { inner_w }
+            let room = ui.nonneg_f32(raw_room - gutter)
+            stretch_w(decl, widths, i, x0, room, ui.Align.Start, mut laid)
+        }
+        ui.engine.Kind.List { at: _ } | ui.engine.Kind.Stack => {
             let room = if unnarrowed && px > 0.0 { more(inner_w, widest(decl, i, laid)) } else { inner_w }
             stretch_w(decl, widths, i, x0, room, ui.Align.Start, mut laid)
         }

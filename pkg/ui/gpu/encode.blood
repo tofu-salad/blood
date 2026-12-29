@@ -1639,9 +1639,11 @@ priv fn encode_rows(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.toke
             } else {
                 is_btn && (ghost_ft.flags & FADE_TEXT_MULTILINE) != 0u8
             }
+            let is_sl_field = live && is_btn && field_live.any && !field_live.multiline
             let pad = shown.style[i].pad
             let tr = if is_btn {
                 if is_ml_field { editor_text_rect_in(at, pad, shown.cell_medium) }
+                else if is_sl_field { field_text_rect_in(at, pad, shown.cell_medium, f) }
                 else { button_text_rect_in(at, pad, shown.cell_medium) }
             } else { inset_rect(at, pad) }
             // Cull on the node rect with a glyph-sized pad: a compact padded
@@ -2079,6 +2081,25 @@ priv fn encode_gpu_traced(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: u
         if bands.focus_end > 0u64 || bands.focus_fade_end > 0u64 {
             flush_focus_layers(decl, shown, theme, gctx, std.u64.MAX, 0u64,
                 mut bands, mut fb, mut trace)
+        }
+    }
+    if shown.scrollbars.len() > 0u64 {
+        let thumb_from = ui.Color.srgb(0x5B, 0x0C, 0x14, 0.96)
+        let thumb_to = ui.Color.srgb(0xB5, 0x1D, 0x2B, 0.96)
+        let flags = quad_flags_for_band(ui.engine.MAX_DRAW_BAND, false)
+        let no_r = [0.0f32, 0.0, 0.0, 0.0]
+        for sb in shown.scrollbars {
+            if !(sb.clip.w > 0.0 && sb.clip.h > 0.0) || !(sb.alpha > 0.004) { continue }
+            if sb.overlay {
+                // Overlay style: flat gold-deep pill thumb, no rail.
+                let ink = ui.Color.srgb(0x6A, 0x54, 0x34, sb.alpha)
+                let q = ui.engine.quad(sb.thumb, sb.clip, ui.engine.QUAD_RECT, flags, 3.0, 0.0, ink, ui.Color.clear(), 0.0, 0.0, 0.0, 1.0)
+                fb.quads.push(apply_quad_clip(q, sb.clip, no_r, mut fb))
+            } else {
+                // Transparent rail in the outside gutter; only the thin crimson thumb is painted.
+                let thumb_q = ui.engine.gradient_quad(sb.thumb, sb.clip, flags, 1.0, thumb_from, thumb_to, true, 0.0, 0.0, 1.0)
+                fb.quads.push(apply_quad_clip(thumb_q, sb.clip, no_r, mut fb))
+            }
         }
     }
     if bands.tris_mixed { stable_partition_base_first(mut fb.tris) { t => ui.canvas.tri_is_overlay(t) } }

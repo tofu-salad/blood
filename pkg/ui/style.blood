@@ -340,6 +340,14 @@ pub struct Style {
     /// Clips descendants, local group marks, canvas strokes, and attached triangles to the
     /// presented bounds inset inward by `nonneg_f32(border_w)` with concentric radii.
     clip_children: bool = false
+    /// Keep a scroll container scrollable with the wheel/keys but omit its painted scrollbar overlay.
+    hide_scrollbar: bool = false
+    /// Overlay scrollbar (bloodstream mockup `.scrollbar`): reserves no layout gutter; paints a 6 px
+    /// pill thumb inset 5 px from the right edge inside a 12 px-inset track, 32 px minimum height,
+    /// drag/click track flush with the right edge. Opacity comes from `scrollbar_opacity`.
+    scrollbar_overlay: bool = false
+    /// Opacity (0..1) of a `scrollbar_overlay` scrollbar; values <= 0.004 hide the thumb and its hit track.
+    scrollbar_opacity: f32 = 1.0
     overlay: bool = false
     /// On an `overlay` container, whether it acts as a hit- and focus-blocking modal backdrop.
     blocks_input: bool = true

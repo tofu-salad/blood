@@ -987,6 +987,15 @@ pub fn Window.upload_external(mut sh: ui.Window, slot: ui.ExternalSlot, pixels: 
         && sh.replace_slot(slot, true)
 }
 
+/// Records that a native renderer already imported an external texture into `slot`
+/// through `ui_gpu_import_external_shared` (or a platform equivalent), refreshing the
+/// retained render-queue lease so frames sampling that slot remain live.
+@budget(max_heap_allocs: 0)
+pub fn Window.bind_native_external(mut sh: ui.Window, slot: ui.ExternalSlot) -> bool needs { ui.WindowHost } {
+    if sh.core.host_handle() == 0u64 || !sh.caps.has(ui.CAP_EXTERNAL_TEX) { return false }
+    sh.replace_slot(slot, true)
+}
+
 /// Binds a raw native texture handle to external slot `slot` (`MacUnsafeHost`, costs `Cap.Unsafe`).
 @budget(max_heap_allocs: 0)
 pub fn Window.bind_external(mut sh: ui.Window, slot: ui.ExternalSlot, source: ui.ExternalSource, object: u64, premultiplied: bool) -> bool needs { ui.WindowHost, ui.MacUnsafeHost } {
