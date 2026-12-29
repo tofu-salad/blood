@@ -43,6 +43,9 @@ pub const QUAD_GRADIENT: u32 = 5u32
 pub const QUAD_MATERIAL_BASE: u32 = 64u32
 /// Maximum custom per-material fragment pipeline slots (`1..=8`).
 pub const MAX_MATERIALS: u32 = 8u32
+/// Built-in procedural material slots understood by the Windows D3D12 shader.
+pub const MATERIAL_SEEK: u32 = 1u32
+pub const MATERIAL_FLOOD: u32 = 2u32
 
 /// `QuadInst.flags`: continuous squircle corners, the modal overlay layer, and a frosted backdrop.
 /// An overlay quad flagged `QUAD_FROST` first lays a blur of what the base layer drew under it
@@ -560,6 +563,36 @@ pub fn quad(
             half_border_w(shadow_blur), half_signed(shadow_dy), 0.0,
             ui.clamp01(half_mul_alpha(shadow_alpha, alpha_mul)),
         )
+    }
+}
+
+/// A custom material quad carrying four f32 shader parameters in the `border` lanes and
+/// secondary color in `second_ink`; the fragment shader decodes both as needed.
+@budget(max_heap_allocs: 0)
+pub fn material_quad(
+    rect: ui.Rect,
+    clip: ui.Rect,
+    kind: u32,
+    flags: u32,
+    radius: f32,
+    fill: ui.Color,
+    second_ink: ui.Color,
+    p0: f32,
+    p1: f32,
+    p2: f32,
+    p3: f32,
+    alpha_mul: f32,
+) -> ui.engine.QuadInst {
+    ui.engine.QuadInst {
+        rect: rect4(rect)
+        clip: rect4(clip)
+        kind
+        flags
+        radii: half4(radius, radius, radius, radius)
+        border: half4(p0, p1, p2, p3)
+        fill: premul(fill, alpha_mul)
+        second_ink: premul(second_ink, alpha_mul)
+        shadow: half4(0.0, 0.0, 0.0, 0.0)
     }
 }
 

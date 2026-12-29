@@ -271,6 +271,130 @@ QuadVOut quad_vs(uint vid : SV_VertexID, uint inst_id : SV_InstanceID) {
     return outv;
 }
 
+// ---- Design-port helpers: blood-drip seek shader + rising flood shader ----
+static const float SEEK_PAD = 12.0;
+static const float SEEK_BAR_Y = 14.0;
+static const float SEEK_DRIPS[8] = { 0.07, 0.18, 0.29, 0.33, 0.46, 0.58, 0.70, 0.80 };
+
+float seek_hash(float n) { return frac(sin(n) * 43758.5453); }
+
+float seek_noise(float2 p) {
+    float2 i = floor(p), f = frac(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float n = i.x + i.y * 57.0;
+    return lerp(lerp(seek_hash(n), seek_hash(n + 1.0), f.x),
+                lerp(seek_hash(n + 57.0), seek_hash(n + 58.0), f.x), f.y);
+}
+
+float seek_smin(float a, float b, float k) {
+    float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
+    return lerp(b, a, h) - k * h * (1.0 - h);
+}
+
+float seek_segment(float2 p, float2 a, float2 b, float ra, float rb) {
+    float2 pa = p - a, ba = b - a;
+    float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+    return length(pa - ba * h) - lerp(ra, rb, h);
+}
+
+float seek_map(float2 p, float2 res, float progress, float time) {
+    const float uBar = 2.0;
+    const float uLength = 1.0;
+    const float uDrop = 1.0;
+    const float uWobble = 1.0;
+    float width = res.x - 2.0 * SEEK_PAD;
+    float head = SEEK_PAD + width * progress;
+
+    float wob = (seek_noise(float2(p.x * 0.11, 3.0)) - 0.4) * 2.0 * uWobble
+              * smoothstep(SEEK_BAR_Y - 2.0, SEEK_BAR_Y + 2.0, p.y);
+    float d = seek_segment(p, float2(SEEK_PAD, SEEK_BAR_Y), float2(head + 0.01, SEEK_BAR_Y), uBar, uBar) - wob;
+
+    for (int i = 0; i < 8; i++) {
+        float s = smoothstep(0.0, 0.03, progress - SEEK_DRIPS[i]);
+        if (s <= 0.001) continue;
+
+        float fi = (float)i;
+        float x = SEEK_PAD + width * SEEK_DRIPS[i];
+        float t = frac(time / (4.0 + 3.0 * seek_hash(fi + 1.0)) + seek_hash(fi + 9.0));
+        float len, bulb, neck;
+
+        if (t < 0.75) {
+            float k = t / 0.75;
+            len = lerp(5.0, 24.0, k * k * k);
+            bulb = lerp(2.0, 3.3, k);
+            neck = lerp(2.1, 0.85, k * k);
+        } else {
+            float u = (t - 0.75) / 0.25;
+            len = 5.0 + 19.0 * exp(-7.0 * u) * cos(14.0 * u);
+            bulb = lerp(2.6, 2.1, u);
+            neck = lerp(0.85, 2.1, smoothstep(0.0, 0.3, u));
+
+            float y = SEEK_BAR_Y + 24.0 * uLength + u * u * 60.0;
+            float r = 3.0 * uDrop * s * (1.0 - smoothstep(res.y - 20.0, res.y - 6.0, y));
+            if (r > 0.1) {
+                float drop = seek_segment(p, float2(x, y - 1.0 - u * 5.0), float2(x, y), r * 0.3, r);
+                d = seek_smin(d, drop, 2.0);
+            }
+        }
+
+        float size = s * uDrop;
+        float2 top = float2(x, SEEK_BAR_Y);
+        float2 tip = float2(x, SEEK_BAR_Y + len * uLength * s);
+        float drip = seek_segment(p, top, tip + float2(0.0, 0.01), 2.5 * size, neck * size);
+        drip = seek_smin(drip, length(p - tip) - bulb * size, 3.0);
+        d = seek_smin(d, drip, 4.0);
+    }
+
+    return max(d, SEEK_BAR_Y - uBar - p.y);
+}
+
+float seek_height(float2 p, float2 res, float progress, float time) {
+    float x = clamp(-seek_map(p, res, progress, time) / 5.0, 0.0, 1.0);
+    float ripple = (seek_noise(p * 0.18 - float2(time * 0.3, 0.0)) - 0.5) * 0.6;
+    return sqrt(x * (2.0 - x)) * 4.0 + ripple * x;
+}
+
+float3 flood_srgb_to_linear(float3 c) {
+    float3 lo = c / 12.92;
+    float3 hi = pow((c + 0.055) / 1.055, float3(2.4, 2.4, 2.4));
+    return lerp(lo, hi, step(float3(0.04045, 0.04045, 0.04045), c));
+}
+
+float flood_hash(float2 p) {
+    p = frac(p * float2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return frac(p.x * p.y);
+}
+
+float flood_noise(float2 p) {
+    float2 i = floor(p), f = frac(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return lerp(lerp(flood_hash(i), flood_hash(i + float2(1.0, 0.0)), f.x),
+                lerp(flood_hash(i + float2(0.0, 1.0)), flood_hash(i + float2(1.0, 1.0)), f.x), f.y);
+}
+
+float flood_fbm(float2 p) {
+    float v = 0.0, a = 0.5;
+    for (int i = 0; i < 4; i++) {
+        v += a * flood_noise(p);
+        p = p * 2.03 + 19.1;
+        a *= 0.5;
+    }
+    return v;
+}
+
+float flood_surf(float x, float t, float level, float churn) {
+    return level + churn * (0.018 * sin(x * 4.1 + t * 1.3)
+         + 0.01 * sin(x * 9.7 - t * 2.1)
+         + 0.09 * (flood_fbm(float2(x * 3.0 - t * 0.5, t * 0.35)) - 0.47));
+}
+
+float flood_flow(float2 p, float time) {
+    float2 q = float2(flood_fbm(p + float2(0.0, time * 0.25)),
+                      flood_fbm(p + float2(5.2, -time * 0.2)));
+    return flood_fbm(p + 2.0 * q);
+}
+
 float4 quad_fs(QuadVOut inp) : SV_Target0 {
     QuadInst q = quads[inp.iid];
     float aa = 0.5 / max(scale, 1.0);
@@ -383,6 +507,90 @@ float4 quad_fs(QuadVOut inp) : SV_Target0 {
         float4 gcol = (float4(ra, ra, ra, ra) + grad * max(fill_cov - ra, 0.0)) * clip_cov;
         if (gcol.a <= 0.0005) { discard; }
         return float4(ign_dither_srgb(inp.pos.xy, gcol), gcol.a);
+    }
+    // Built-in SeekParams material (kind 65): design blood-drip seek shader.
+    // border lanes: x=progress, y=time seconds, z/w reserved.
+    if (q.kind == 65u) {
+        float4 sp = unpack_f16x4(q.border);
+        float2 res = max(q.rect.zw, float2(1.0, 1.0));
+        float progress = saturate(sp.x);
+        float seek_time = sp.y;
+        float2 p = inp.pt - q.rect.xy;
+        float d = seek_map(p, res, progress, seek_time);
+        if (d > 10.0) { discard; }
+
+        float e = 0.6;
+        float h = seek_height(p, res, progress, seek_time);
+        float3 n = normalize(float3(
+            seek_height(p - float2(e, 0.0), res, progress, seek_time) - seek_height(p + float2(e, 0.0), res, progress, seek_time),
+            seek_height(p - float2(0.0, e), res, progress, seek_time) - seek_height(p + float2(0.0, e), res, progress, seek_time),
+            2.0 * e));
+        float3 L = normalize(float3(-0.45, -0.7, 0.55));
+        float3 V = float3(0.0, 0.0, 1.0);
+        float3 H = normalize(L + V);
+        float3 uColor = fill.rgb;
+        float3 col = lerp(uColor, uColor * 0.35, smoothstep(0.8, 3.8, h));
+        col *= 0.5 + 0.6 * max(dot(n, L), 0.0);
+        col += uColor * 0.72 * pow(max(dot(n.xy, -L.xy), 0.0), 1.5);
+        float nh = max(dot(n, H), 0.0);
+        float3 shine = flood_srgb_to_linear(float3(1.0, 0.85, 0.82)) * pow(nh, 90.0) * 1.1;
+        shine += flood_srgb_to_linear(float3(0.5, 0.08, 0.07)) * pow(nh, 14.0) * 0.3;
+        float3 H2 = normalize(normalize(float3(0.6, 0.3, 0.6)) + V);
+        shine += flood_srgb_to_linear(float3(0.6, 0.3, 0.25)) * pow(max(dot(n, H2), 0.0), 60.0) * 0.5;
+        col += shine;
+        col += flood_srgb_to_linear(float3(0.2, 0.05, 0.04)) * pow(1.0 - n.z, 3.0);
+
+        float aa_s = max(0.7 / max(scale, 1.0), 0.0005);
+        float alpha = 1.0 - smoothstep(-aa_s, aa_s, d);
+        float shadow = (1.0 - smoothstep(-2.0, 5.0, seek_map(p - float2(1.5, 3.0), res, progress, seek_time))) * 0.55;
+        float out_a = saturate(alpha + shadow * (1.0 - alpha));
+        if (out_a <= 0.0005) { discard; }
+        float3 out_rgb = col * alpha;
+        return float4(ign_dither_srgb(inp.pos.xy, float4(out_rgb, out_a)), out_a);
+    }
+    // Built-in FloodParams material (kind 66): exact port of the mockup's
+    // rising-flood shader (design/mockups/blood-vampire.html #loadFlood).
+    // border lanes: x=level, y=churn, z=time seconds, w reserved.
+    if (q.kind == 66u) {
+        float4 fp = unpack_f16x4(q.border);
+        float level = fp.x;
+        float churn = max(fp.y, 0.0);
+        float time = max(fp.z, 0.0);
+        float ah = max(q.rect.w, 1.0);
+        float2 loc = inp.pt - q.rect.xy;
+        float2 p = float2(loc.x / ah, (ah - loc.y) / ah);
+        float px = 1.5 / ah;
+        float back = flood_surf(p.x + 3.7, time * 0.8, level, churn) + 0.035 - p.y;
+        float front = flood_surf(p.x, time, level, churn) - p.y;
+
+        float a = smoothstep(-px, px, back);
+        float4 c = float4(float3(0.14, 0.0, 0.004) * a, a);
+
+        a = smoothstep(-px, px, front);
+        if (a > 0.0) {
+            float2 qpt = p * float2(2.5, 3.5);
+            float e = 0.03;
+            float f = flood_flow(qpt, time);
+            float3 n = normalize(float3(
+                (f - flood_flow(qpt + float2(e, 0.0), time)) / e * 0.6,
+                (f - flood_flow(qpt + float2(0.0, e), time)) / e * 0.6,
+                1.0));
+            float3 L = normalize(float3(-0.4, 0.7, 0.6));
+            float spec = pow(max(dot(n, normalize(L + float3(0.0, 0.0, 1.0))), 0.0), 60.0);
+            float3 col = lerp(float3(0.4, 0.006, 0.004), float3(0.07, 0.0, 0.002),
+                              smoothstep(0.0, 0.35, front));
+            col *= 0.6 + 0.6 * max(dot(n, L), 0.0);
+            col += float3(0.8, 0.45, 0.4) * spec * 0.45
+                 + float3(0.3, 0.02, 0.015) * exp(-front * 90.0);
+            c = float4(col * a, a) + c * (1.0 - a);
+        }
+        c *= clip_cov * fill_cov;
+        if (c.a <= 0.0005) { discard; }
+        // The mockup writes display sRGB values to its WebGL canvas. The UI
+        // renders to an sRGB target, so decode the final design color once.
+        float3 straight = c.rgb / max(c.a, 1e-6);
+        c = float4(flood_srgb_to_linear(straight) * c.a, c.a);
+        return float4(ign_dither_srgb(inp.pos.xy, c), c.a);
     }
     // Discard unknown/custom quad kinds instead of interpreting packed params as a plain rect.
     if (q.kind != 0u) { discard; }

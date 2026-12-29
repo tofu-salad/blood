@@ -22,6 +22,10 @@ pub struct PaintRect {
     border_w: f32 = 0.0
     border_color: Color = Color.clear()
     material: u32 = 0u32
+    p0: f32 = 0.0
+    p1: f32 = 0.0
+    p2: f32 = 0.0
+    p3: f32 = 0.0
 }
 
 @budget(max_heap_allocs: 0)
@@ -62,6 +66,8 @@ fn PaintRect.emits(p: PaintRect, border_w: f32) -> bool {
 fn PaintRect.valid(p: PaintRect) -> bool {
     p.material <= ui.engine.MAX_MATERIALS && p.radius >= 0.0 && p.radius <= PAINT_HALF_MAX
         && paint_bounds_ok(p.at) && paint_color_ok(p.fill, 1.0) && paint_color_ok(p.border_color, 1.0)
+        && std.f32.is_finite(p.p0) && std.f32.is_finite(p.p1)
+        && std.f32.is_finite(p.p2) && std.f32.is_finite(p.p3)
 }
 
 namespace ui.engine
@@ -111,7 +117,11 @@ priv fn emit_paint_rect(p: ui.PaintRect, i: u64, s: ui.engine.Shown, own_clip: b
     let flags = quad_band_flags(mut bands, s.style[i].overlay, rect, clip, true)
         | (if own_clip { ui.engine.QUAD_FIELD_MARK } else { 0u32 })
     let kind = if p.material > 0u32 { QUAD_MATERIAL_BASE + p.material } else { QUAD_RECT }
-    let q = quad(rect, clip, kind, flags, p.radius * scale, border_w * scale, p.fill, border_col, 0.0, 0.0, 0.0, alpha)
+    let q = if p.material > 0u32 {
+        material_quad(rect, clip, kind, flags, p.radius * scale, p.fill, p.border_color, p.p0, p.p1, p.p2, p.p3, alpha)
+    } else {
+        quad(rect, clip, kind, flags, p.radius * scale, border_w * scale, p.fill, border_col, 0.0, 0.0, 0.0, alpha)
+    }
     fb.quads.push(apply_quad_clip(q, clip, clip_r, mut fb))
 }
 
