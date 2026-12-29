@@ -213,6 +213,7 @@ typedef struct UiWinShared {
     ID3D12PipelineState *image_pso;
     ID3D12PipelineState *dcomp_pso;
     bool                 is_warp;
+    uint64_t             adapter_luid;
     uint32_t             ref_count;  // Live UiGpu / worker owners; guarded by g_dev_lock
     uint64_t             generation; // Monotonic generation ID (> 0)
 } UiWinShared;
@@ -570,6 +571,8 @@ static UiWinShared *shared_create_new(bool prefer_warp, uint64_t generation) {
             if (!skip) {
                 hr = D3D12CreateDevice((IUnknown *)adapter, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void **)&s->device);
                 if (SUCCEEDED(hr) && s->device) {
+                    s->adapter_luid = ((uint64_t)(uint32_t)desc.AdapterLuid.HighPart << 32) |
+                                      (uint64_t)desc.AdapterLuid.LowPart;
                     COM_RELEASE(adapter);
                     break;
                 }
@@ -695,6 +698,9 @@ typedef struct TexSlot {
     uint64_t        upload_batch_id;
     uint64_t        upload_fence;
     uint64_t        draw_fence;
+    uint64_t        shared_handle;
+    uint64_t        shared_generation;
+    D3D12_RESOURCE_STATES res_state;
     bool            premul;
 } TexSlot;
 
@@ -712,6 +718,13 @@ typedef struct RetiredSrv {
     uint32_t slot;
     uint64_t fence;
 } RetiredSrv;
+
+#define MAX_RETIRED_SHARED 16u
+typedef struct RetiredShared {
+    uint64_t handle;
+    uint64_t generation;
+    uint64_t fence;
+} RetiredShared;
 
 typedef struct UiGlyphBand {
     uint32_t band;
@@ -836,6 +849,9 @@ struct UiGpu {
     size_t                      retired_res_cap;
     RetiredSrv                  retired_srv[SRV_TEX_POOL_CAP];
     size_t                      retired_srv_len;
+    RetiredShared               retired_shared[MAX_RETIRED_SHARED];
+    uint32_t                    retired_shared_len;
+    volatile LONG               shared_cache_clear;
     uint64_t                    drawn_img_mask[(MAX_IMAGES + 63u) / 64u];
     uint64_t                    drawn_ext_mask[(UI_MAX_EXTERNAL + 63u) / 64u];
 
@@ -1805,6 +1821,7 @@ static bool upload_and_bind_slot(
         .tex = tex, .shadow = old.shadow, .shadow_bytes = old.shadow_bytes,
         .w = w, .h = h, .srv_slot = new_srv,
         .upload_batch_id = batch_id, .upload_fence = upload_fence,
+        .res_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
     };
     write_tex_srv(g->shared->device, tex, fmt, srv_cpu(g, new_srv));
     // Capacity for 1 extra entry was reserved by upload_rgba_to_tex above.
@@ -1900,6 +1917,9 @@ static bool release_gpu_objects(UiGpu *g, bool skip_wait, bool keep_retained) {
         COM_RELEASE(g->externals[i].tex);
         memset(&g->externals[i], 0, sizeof(g->externals[i]));
     }
+    g->retired_shared_len = 0u;
+    memset(g->retired_shared, 0, sizeof(g->retired_shared));
+    g->shared_cache_clear = 0;
     COM_RELEASE(g->dummy_tex);
     if (g->atlas_ct_upload && g->atlas_ct_upload_ptr) {
         ID3D12Resource_Unmap(g->atlas_ct_upload, 0u, NULL);
@@ -3207,6 +3227,60 @@ static void draw_layer(
     }
 }
 
+static void prune_retired_shared(UiGpu *g) {
+    if (!g || g->retired_shared_len == 0u) return;
+    uint32_t keep = 0u;
+    for (uint32_t i = 0u; i < g->retired_shared_len; i++) {
+        RetiredShared it = g->retired_shared[i];
+        if (!fence_done(g, it.fence)) g->retired_shared[keep++] = it;
+    }
+    g->retired_shared_len = keep;
+}
+
+static void note_retired_shared(UiGpu *g, const TexSlot *slot) {
+    if (!g || !slot || slot->shared_handle == 0uLL) return;
+    prune_retired_shared(g);
+    if (g->retired_shared_len >= MAX_RETIRED_SHARED) {
+        (void)wait_gpu_idle(g);
+        prune_retired_shared(g);
+        if (g->retired_shared_len >= MAX_RETIRED_SHARED) {
+            memmove(&g->retired_shared[0], &g->retired_shared[1],
+                (size_t)(MAX_RETIRED_SHARED - 1u) * sizeof(RetiredShared));
+            g->retired_shared_len = MAX_RETIRED_SHARED - 1u;
+        }
+    }
+    g->retired_shared[g->retired_shared_len++] = (RetiredShared){
+        .handle = slot->shared_handle,
+        .generation = slot->shared_generation,
+        .fence = slot->draw_fence,
+    };
+}
+
+// Cross-API shared textures are produced by D3D11 and imported into D3D12 in COMMON.
+// Transition them to PIXEL_SHADER_RESOURCE for this pass and back to COMMON after
+// sampling so the producer can write the next frame.
+static void shared_externals_begin(UiGpu *g, ID3D12GraphicsCommandList *cmd) {
+    if (!g) return;
+    for (uint32_t i = 0u; i < UI_MAX_EXTERNAL; i++) {
+        TexSlot *ts = &g->externals[i];
+        if (!ts->tex || ts->shared_handle == 0uLL) continue;
+        if (ts->res_state == D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) continue;
+        barrier_transition(cmd, ts->tex, ts->res_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        ts->res_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    }
+}
+
+static void shared_externals_end(UiGpu *g, ID3D12GraphicsCommandList *cmd) {
+    if (!g) return;
+    for (uint32_t i = 0u; i < UI_MAX_EXTERNAL; i++) {
+        TexSlot *ts = &g->externals[i];
+        if (!ts->tex || ts->shared_handle == 0uLL) continue;
+        if (ts->res_state == D3D12_RESOURCE_STATE_COMMON) continue;
+        barrier_transition(cmd, ts->tex, ts->res_state, D3D12_RESOURCE_STATE_COMMON);
+        ts->res_state = D3D12_RESOURCE_STATE_COMMON;
+    }
+}
+
 static void encode_scene_pass(
     UiGpu *g, ID3D12GraphicsCommandList *cmd,
     D3D12_CPU_DESCRIPTOR_HANDLE rtv,
@@ -3242,6 +3316,7 @@ static void encode_scene_pass(
     // Base layer, then modal overlay layer: quads -> tris -> images -> strokes -> glyphs per band.
     memset(g->drawn_img_mask, 0, sizeof(g->drawn_img_mask));
     memset(g->drawn_ext_mask, 0, sizeof(g->drawn_ext_mask));
+    shared_externals_begin(g, cmd);
     draw_layer(
         g, cmd, psos, f->base_max_band, f->base_mask,
         0u, f->base_q, 0u, f->base_t, 0u, f->base_i,
@@ -3258,6 +3333,7 @@ static void encode_scene_pass(
         f->base_g, f->ov_g, f->ov_g_bands, f->ov_g_band_n, f->clip_cnt,
         use_ct, f->ct_params
     );
+    shared_externals_end(g, cmd);
 }
 
 // -----------------------------------------------------------------------------
@@ -3761,6 +3837,7 @@ uint64_t ui_gpu_render(
     g->icon_run_prefix = 0u;
     if (ic_prefix > run_count) ic_prefix = run_count;
     if (!check_device_ok(g) || !configure_targets(g)) return 0uLL;
+    if (InterlockedExchange(&g->shared_cache_clear, 0) != 0) prune_retired_shared(g);
     bool theme_light = g->theme_light;
     bool use_offscreen = g->headless || ((flags & UI_PRESENT_OFFSCREEN) != 0u);
     if (!use_offscreen) {
@@ -4400,6 +4477,7 @@ bool ui_gpu_upload_external_pixels(
     uint64_t min_len = (uint64_t)(h - 1u) * (uint64_t)rb + (uint64_t)w * 4uLL;
     if (min_len > pixels_len) return false;
     if (!check_device_ok(g)) return false;
+    note_retired_shared(g, &g->externals[slot - 1u]);
     DXGI_FORMAT fmt = (order == PixelOrder_Bgra8) ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
     if (!upload_and_bind_slot(g, &g->externals[slot - 1u], pixels, w, h, rb, fmt))
         return false;
@@ -4411,9 +4489,108 @@ bool ui_gpu_clear_external_texture(UiGpu *g, uint32_t slot) {
     if (!g || slot == 0u || slot > UI_MAX_EXTERNAL) return false;
     TexSlot *ts = &g->externals[slot - 1u];
     bool had = ts->tex != NULL || ts->srv_slot != 0u;
+    note_retired_shared(g, ts);
     release_tex_slot(g, ts);
     if (had) invalidate_last_frame_for_image(g, UI_IMAGE_EXTERNAL | slot);
     return true;
+}
+
+uint64_t ui_gpu_adapter_luid(const UiGpu *g) {
+    return (g && g->shared) ? g->shared->adapter_luid : 0uLL;
+}
+
+bool ui_gpu_import_external_shared(
+    UiGpu *g, uint32_t slot, uint64_t generation, uint64_t shared_handle,
+    uint32_t w, uint32_t h, bool premul
+) {
+    if (!g || !g->shared || !g->shared->device || g->dev_gen != g->shared->generation ||
+        slot == 0u || slot > UI_MAX_EXTERNAL || shared_handle == 0uLL ||
+        generation == 0uLL || w == 0u || h == 0u || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM) {
+        return false;
+    }
+    if (!check_device_ok(g)) return false;
+    prune_retired_shared(g);
+    TexSlot *ts = &g->externals[slot - 1u];
+    if (ts->tex && ts->shared_handle == shared_handle && ts->shared_generation == generation &&
+        ts->w == w && ts->h == h) {
+        ts->premul = premul;
+        return true;
+    }
+    ID3D12Resource *tex = NULL;
+    HRESULT hr = ID3D12Device_OpenSharedHandle(
+        g->shared->device, (HANDLE)(uintptr_t)shared_handle,
+        &IID_ID3D12Resource, (void **)&tex
+    );
+    if (FAILED(hr) || !tex) return false;
+    uint32_t new_srv = alloc_srv_slot(g);
+    if (new_srv == 0u) {
+        COM_RELEASE(tex);
+        return false;
+    }
+    write_tex_srv(g->shared->device, tex, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, srv_cpu(g, new_srv));
+    if (ts->tex || ts->srv_slot != 0u) {
+        note_retired_shared(g, ts);
+        TexSlot old = *ts;
+        memset(ts, 0, sizeof(*ts));
+        if (old.tex &&
+            !retire_res(g, old.tex, old.upload_batch_id, old.upload_fence, old.draw_fence)) {
+            *ts = old;
+            COM_RELEASE(tex);
+            free_srv_slot_now(g, new_srv);
+            return false;
+        }
+        retire_srv(g, old.srv_slot, old.draw_fence);
+    }
+    *ts = (TexSlot){
+        .tex = tex, .w = w, .h = h, .srv_slot = new_srv,
+        .shared_handle = shared_handle, .shared_generation = generation,
+        .res_state = D3D12_RESOURCE_STATE_COMMON, .premul = premul,
+    };
+    invalidate_last_frame_for_image(g, UI_IMAGE_EXTERNAL | slot);
+    return true;
+}
+
+bool ui_gpu_shared_import_busy(
+    const void *gpu_ptr, uint64_t generation, uint64_t shared_handle
+) {
+    const UiGpu *g = (const UiGpu *)gpu_ptr;
+    if (!g || shared_handle == 0uLL || generation == 0uLL) return false;
+    for (uint32_t i = 0u; i < UI_MAX_EXTERNAL; i++) {
+        const TexSlot *ts = &g->externals[i];
+        if (ts->tex && ts->shared_handle == shared_handle && ts->shared_generation == generation) {
+            return true;
+        }
+    }
+    for (uint32_t i = 0u; i < g->retired_shared_len; i++) {
+        const RetiredShared *it = &g->retired_shared[i];
+        if (it->handle == shared_handle && it->generation == generation &&
+            !fence_done(g, it->fence)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void ui_gpu_request_external_cache_clear(void *gpu_ptr) {
+    UiGpu *g = (UiGpu *)gpu_ptr;
+    if (g) (void)InterlockedExchange(&g->shared_cache_clear, 1);
+}
+
+void ui_gpu_quiesce_external(void *gpu_ptr) {
+    UiGpu *g = (UiGpu *)gpu_ptr;
+    if (!g) return;
+    (void)drain_uploads_and_reap(g);
+    for (uint32_t i = 0u; i < UI_MAX_EXTERNAL; i++) {
+        TexSlot *ts = &g->externals[i];
+        if (!ts->tex && ts->srv_slot == 0u) continue;
+        if (ts->tex) COM_RELEASE(ts->tex);
+        if (ts->srv_slot >= SRV_SLOT_TEX_POOL) free_srv_slot_now(g, ts->srv_slot);
+        memset(ts, 0, sizeof(*ts));
+    }
+    g->retired_shared_len = 0u;
+    memset(g->retired_shared, 0, sizeof(g->retired_shared));
+    g->shared_cache_clear = 0;
+    reap_retired(g);
 }
 
 // -----------------------------------------------------------------------------

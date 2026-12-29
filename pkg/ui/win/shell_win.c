@@ -570,6 +570,8 @@ typedef struct WinShell {
     bool              glass_dark;
     bool              dwm_glass_applied;
     bool              uses_dcomp;
+    bool              gpu_resize_pending;
+    bool              immediate_gpu_resize;
     uint32_t          resizing_programmatic_depth;
     bool              fullscreen;
     bool              in_fullscreen_toggle;
@@ -582,6 +584,15 @@ typedef struct WinShell {
     int               nc_pressed; // 0 or HTMINBUTTON / HTMAXBUTTON / HTCLOSE
     uint8_t           buttons_down; // bit 0 left, bit 1 right, bit 2 middle
     bool              focused;
+    bool              drag_active;
+    bool              drag_moved;
+    bool              drag_was_maximized;
+    bool              snap_restore_valid;
+    RECT              snap_restore_rect;
+    int32_t           drag_cursor_x;
+    int32_t           drag_cursor_y;
+    int32_t           drag_win_x;
+    int32_t           drag_win_y;
     bool              has_origin;
     bool              theme_light;
 
@@ -1817,9 +1828,15 @@ static uint64_t toggle_fullscreen_shell(WinShell *s) {
 
 static void resize_gpu_for_shell(WinShell *s) {
     if (!s || !s->gpu) return;
+    s->gpu_resize_pending = false;
     s->cap_frame.valid = false;
     (void)ui_gpu_resize(s->gpu, s->w_pt, s->h_pt, effective_scale(s));
     (void)sync_dcomp_swapchain(s);
+}
+
+static void flush_pending_gpu_resize(WinShell *s) {
+    if (!s || !s->gpu || !s->gpu_resize_pending) return;
+    resize_gpu_for_shell(s);
 }
 
 static void resize_hwnd_for_shell(WinShell *s) {
@@ -1927,6 +1944,156 @@ static void dispatch_live_resize(WinShell *s, HostEvent ev) {
         return;
     }
     (void)push_event_shell(s, ev);
+}
+
+// -----------------------------------------------------------------------------
+// Caption drag + Aero-style snap without DefWindowProc's blocking move loop
+// -----------------------------------------------------------------------------
+static int snap_edge_threshold(HWND hwnd) {
+    UINT dpi = GetDpiForWindow(hwnd);
+    if (dpi < 48u) dpi = 96u;
+    int t = (int)(10u * dpi / 96u);
+    return t < 6 ? 6 : t;
+}
+
+static void begin_caption_drag_move(WinShell *s, HWND hwnd, POINT pt) {
+    if (!s || !hwnd || s->drag_moved) return;
+    int dx = pt.x - s->drag_cursor_x;
+    int dy = pt.y - s->drag_cursor_y;
+    if (dx > -3 && dx < 3 && dy > -3 && dy < 3) return;
+
+    RECT wr = { 0 };
+    if (!GetWindowRect(hwnd, &wr)) return;
+    int cur_w = wr.right - wr.left;
+    if (cur_w < 1) cur_w = 1;
+    int max_off = (int)llround(32.0 * (double)effective_scale(s));
+    int off_y = s->drag_cursor_y - wr.top;
+    if (off_y < 0) off_y = 0;
+    if (off_y > max_off) off_y = max_off;
+    double rx = (double)(s->drag_cursor_x - wr.left) / (double)cur_w;
+    if (rx < 0.0) rx = 0.0;
+    if (rx > 1.0) rx = 1.0;
+
+    RECT normal = { 0 };
+    bool have_normal = false;
+    if (s->drag_was_maximized) {
+        WINDOWPLACEMENT wp;
+        memset(&wp, 0, sizeof(wp));
+        wp.length = sizeof(wp);
+        if (GetWindowPlacement(hwnd, &wp)) {
+            normal = wp.rcNormalPosition;
+            have_normal = true;
+        }
+    } else if (s->snap_restore_valid) {
+        normal = s->snap_restore_rect;
+        have_normal = true;
+    }
+    if (have_normal) {
+        int nw = normal.right - normal.left;
+        int nh = normal.bottom - normal.top;
+        if (nw > 0 && nh > 0) {
+            int new_x = pt.x - (int)(rx * (double)nw);
+            int new_y = pt.y - off_y;
+            if (s->drag_was_maximized) {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            SetWindowPos(hwnd, NULL, new_x, new_y, nw, nh,
+                SWP_NOZORDER | SWP_NOACTIVATE);
+            s->drag_win_x = new_x;
+            s->drag_win_y = new_y;
+            s->drag_cursor_x = pt.x;
+            s->drag_cursor_y = pt.y;
+            s->drag_was_maximized = false;
+            s->snap_restore_valid = false;
+        }
+    }
+    s->drag_moved = true;
+}
+
+static bool caption_drag_update(WinShell *s, HWND hwnd) {
+    if (!s || !s->drag_active) return false;
+    POINT pt;
+    if (!GetCursorPos(&pt)) return true;
+    if (!s->drag_moved) {
+        begin_caption_drag_move(s, hwnd, pt);
+        if (!s->drag_moved) return true;
+    }
+    int nx = s->drag_win_x + (pt.x - s->drag_cursor_x);
+    int ny = s->drag_win_y + (pt.y - s->drag_cursor_y);
+    (void)SetWindowPos(
+        hwnd, NULL, nx, ny, 0, 0,
+        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER
+    );
+    return true;
+}
+
+static void caption_drag_finish(WinShell *s, HWND hwnd) {
+    if (!s || !hwnd || !s->drag_active) return;
+    bool moved = s->drag_moved;
+    s->drag_active = false;
+    s->drag_moved = false;
+    s->drag_was_maximized = false;
+    if (GetCapture() == hwnd) ReleaseCapture();
+    if (!moved || s->is_panel || s->is_overlay || s->fullscreen) return;
+
+    POINT pt;
+    if (!GetCursorPos(&pt)) return;
+    HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi;
+    memset(&mi, 0, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    if (!mon || !GetMonitorInfoW(mon, &mi)) return;
+    RECT work = mi.rcWork;
+    int ww = work.right - work.left;
+    int wh = work.bottom - work.top;
+    if (ww <= 0 || wh <= 0) return;
+
+    int th = snap_edge_threshold(hwnd);
+    bool near_top = pt.y <= work.top + th;
+    bool near_bottom = pt.y >= work.bottom - th;
+    bool near_left = pt.x <= work.left + th;
+    bool near_right = pt.x >= work.right - th;
+    if (!(near_top || near_bottom || near_left || near_right)) return;
+
+    int half_w = ww / 2;
+    int half_h = wh / 2;
+    RECT target = { 0 };
+    bool maximize = false;
+    if (near_top && near_left) {
+        target = (RECT){ work.left, work.top, work.left + half_w, work.top + half_h };
+    } else if (near_top && near_right) {
+        target = (RECT){ work.left + half_w, work.top, work.right, work.top + half_h };
+    } else if (near_bottom && near_left) {
+        target = (RECT){ work.left, work.top + half_h, work.left + half_w, work.bottom };
+    } else if (near_bottom && near_right) {
+        target = (RECT){ work.left + half_w, work.top + half_h, work.right, work.bottom };
+    } else if (near_top) {
+        maximize = true;
+    } else if (near_left) {
+        target = (RECT){ work.left, work.top, work.left + half_w, work.bottom };
+    } else if (near_right) {
+        target = (RECT){ work.left + half_w, work.top, work.right, work.bottom };
+    } else {
+        return;
+    }
+
+    if (maximize) {
+        s->snap_restore_valid = false;
+        ShowWindow(hwnd, SW_MAXIMIZE);
+        return;
+    }
+    RECT cur = { 0 };
+    if (!GetWindowRect(hwnd, &cur)) return;
+    if (!s->snap_restore_valid) {
+        s->snap_restore_rect = cur;
+        s->snap_restore_valid = true;
+    }
+    SetWindowPos(
+        hwnd, NULL,
+        target.left, target.top,
+        target.right - target.left, target.bottom - target.top,
+        SWP_NOZORDER | SWP_NOACTIVATE
+    );
 }
 
 // -----------------------------------------------------------------------------
@@ -2064,6 +2231,24 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
 
         case WM_NCLBUTTONDOWN:
+            // Handle caption drag without DefWindowProc's modal move loop, which
+            // would block the app's frame sync/present pass while dragging.
+            if ((int)wp == HTCAPTION && !s->is_panel && !s->is_overlay && !s->fullscreen && !IsIconic(hwnd)) {
+                POINT pt;
+                RECT wr;
+                if (GetCursorPos(&pt) && GetWindowRect(hwnd, &wr)) {
+                    s->drag_active = true;
+                    s->drag_moved = false;
+                    s->drag_was_maximized = IsZoomed(hwnd) != 0;
+                    s->drag_cursor_x = pt.x;
+                    s->drag_cursor_y = pt.y;
+                    s->drag_win_x = wr.left;
+                    s->drag_win_y = wr.top;
+                    (void)SetForegroundWindow(hwnd);
+                    SetCapture(hwnd);
+                    return 0;
+                }
+            }
             if (s->unified_toolbar && !s->fullscreen) {
                 if (win_is_caption_button(wp)) {
                     if (s->nc_pressed != (int)wp || s->nc_hover != (int)wp) {
@@ -2081,6 +2266,10 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
 
         case WM_NCLBUTTONUP:
+            if (s->drag_active) {
+                caption_drag_finish(s, hwnd);
+                return 0;
+            }
             if (s->unified_toolbar && !s->fullscreen) {
                 if (win_is_caption_button(wp)) {
                     int pressed = s->nc_pressed;
@@ -2128,6 +2317,7 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
 
         case WM_NCMOUSEMOVE:
+            if (caption_drag_update(s, hwnd)) return 0;
             if (s->unified_toolbar && !s->fullscreen) {
                 if (!s->nc_mouse_tracked) {
                     TRACKMOUSEEVENT tme = {
@@ -2279,7 +2469,8 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                 if (nh > 16384u) nh = 16384u;
                 s->w_pt = nw;
                 s->h_pt = nh;
-                resize_gpu_for_shell(s);
+                if (s->immediate_gpu_resize) resize_gpu_for_shell(s);
+                else s->gpu_resize_pending = true;
                 HostEvent ev = {
                     .kind = EV_RESIZE,
                     .a = (int32_t)(nw * 16u),
@@ -2313,7 +2504,11 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             if (nh > 16384u) nh = 16384u;
             s->w_pt = nw;
             s->h_pt = nh;
-            resize_gpu_for_shell(s);
+            // Do not call ResizeBuffers synchronously inside WM_SIZE: fullscreen
+            // style/placement transitions can leave DWM's composition plane stuck.
+            // BLOOD_UI_IMMEDIATE_GPU_RESIZE=1 restores the old synchronous resize for A/B testing.
+            if (s->immediate_gpu_resize) resize_gpu_for_shell(s);
+            else s->gpu_resize_pending = true;
             if (s->resizing_programmatic_depth == 0u) {
                 HostEvent ev = {
                     .kind = EV_RESIZE,
@@ -2380,6 +2575,7 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         }
 
         case WM_MOUSEMOVE: {
+            if (caption_drag_update(s, hwnd)) return 0;
             if (s->unified_toolbar && (s->nc_hover != 0 || s->nc_pressed != 0)) {
                 s->nc_hover = 0;
                 s->nc_pressed = 0;
@@ -2414,6 +2610,9 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             return 0;
 
         case WM_CAPTURECHANGED:
+            s->drag_active = false;
+            s->drag_moved = false;
+            s->drag_was_maximized = false;
             s->buttons_down = 0u;
             return 0;
 
@@ -2455,6 +2654,10 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         case WM_LBUTTONUP:
         case WM_RBUTTONUP:
         case WM_MBUTTONUP: {
+            if (msg == WM_LBUTTONUP && s->drag_active) {
+                caption_drag_finish(s, hwnd);
+                return 0;
+            }
             uint32_t btn = msg == WM_LBUTTONUP ? UI_BUTTON_LEFT
                 : (msg == WM_RBUTTONUP ? UI_BUTTON_RIGHT : UI_BUTTON_MIDDLE);
             uint8_t bit = (uint8_t)(1u << btn);
@@ -3099,14 +3302,20 @@ static bool init_windowed_surface(WinShell *s) {
         }
     }
 
-    // Try DirectComposition first for tear-free SwapChainForComposition + vibrancy.
+    // The HWND flip-model swapchain is the default here: DirectComposition's
+    // composition swapchain path triggered full-monitor flashes and DWM
+    // sluggishness on this app's AMD target. Set BLOOD_UI_ENABLE_DCOMP=1 to
+    // opt back into DirectComposition for testing.
     BloodDCompDevice *dcomp_dev = NULL;
+    bool want_dcomp = env_flag_set(L"BLOOD_UI_ENABLE_DCOMP") && !env_flag_set(L"BLOOD_UI_DISABLE_DCOMP");
     bool try_dcomp = false;
 #ifdef UI_WIN_TEST
     if (!g_test_force_no_dcomp)
 #endif
     {
-        try_dcomp = SUCCEEDED(DCompositionCreateDevice(NULL, &DCOMP_IID_Device, (void **)&dcomp_dev)) && dcomp_dev != NULL;
+        if (want_dcomp) {
+            try_dcomp = SUCCEEDED(DCompositionCreateDevice(NULL, &DCOMP_IID_Device, (void **)&dcomp_dev)) && dcomp_dev != NULL;
+        }
     }
 
     for (int attempt = 0; attempt < 2; attempt++) {
@@ -3751,6 +3960,12 @@ void *ui_win_hwnd_for_host(uint64_t host) {
     return (void *)s->hwnd;
 }
 
+void *ui_win_gpu_for_host(uint64_t host) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->gpu) return NULL;
+    return (void *)s->gpu;
+}
+
 // -----------------------------------------------------------------------------
 // ALL 58 Unified WindowHost ABI Exports (pkg/ui/ui_host_abi.h)
 // -----------------------------------------------------------------------------
@@ -3811,6 +4026,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
     s->script_len = 240;
     s->hcursor = LoadCursorW(NULL, IDC_ARROW);
     s->prefer_warp = env_flag_set(L"BLOOD_UI_PREFER_WARP");
+    s->immediate_gpu_resize = env_flag_set(L"BLOOD_UI_IMMEDIATE_GPU_RESIZE");
 
     if (win_copy_title_utf8(s->title, title, title_len) == 0u) {
         snprintf(s->title, sizeof(s->title), "Blood UI");
@@ -5391,6 +5607,7 @@ uint64_t blood_ui_present_frame(
 ) {
     BORROW_SHELL(s, host);
     if (!s || !s->gpu || s->in_present) return 0uLL;
+    flush_pending_gpu_resize(s);
     bool offscreen_only = (flags & UI_PRESENT_OFFSCREEN) != 0uLL;
     if (!offscreen_only) {
         bool active = (flags & 1uLL) != 0uLL;

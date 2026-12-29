@@ -229,6 +229,15 @@ bool     ui_gpu_upload_external_pixels(
     uint32_t w, uint32_t h, uint32_t row_bytes, uint32_t order
 );
 bool     ui_gpu_clear_external_texture(UiGpu *g, uint32_t slot);
+bool     ui_gpu_import_external_shared(
+    UiGpu *g, uint32_t slot, uint64_t generation, uint64_t shared_handle,
+    uint32_t w, uint32_t h, bool premul
+);
+bool     ui_gpu_shared_import_busy(
+    const void *gpu, uint64_t generation, uint64_t shared_handle
+);
+void     ui_gpu_request_external_cache_clear(void *gpu);
+void     ui_gpu_quiesce_external(void *gpu);
 UiText  *ui_gpu_text(UiGpu *g);
 // Pixel size query & readback: dst == NULL || dst_cap == 0 returns ((px_w << 32) | px_h)
 // (even on a live windowed surface before the first render); otherwise copies tight BGRA8 rows
@@ -254,6 +263,7 @@ void    *ui_gpu_frame_latency_handle(const UiGpu *g);
 void     ui_gpu_note_frame_latency_ready(UiGpu *g);
 // Diagnostics & DXGI_ERROR_DEVICE_REMOVED recovery hook.
 bool     ui_gpu_is_warp(const UiGpu *g);
+uint64_t ui_gpu_adapter_luid(const UiGpu *g);
 uint64_t ui_gpu_device_removed_count(const UiGpu *g);
 uint64_t ui_gpu_recover_backoff_us(const UiGpu *g);
 bool     ui_gpu_recover_device_removed(UiGpu *g);
@@ -401,6 +411,8 @@ uint64_t ui_win_debug_error_count(uint64_t host);
 void    *ui_win_a11y_root_for_host(uint64_t host);
 // Returns the live Win32 HWND (opaque void*) for internal shell tests, or NULL when headless.
 void    *ui_win_hwnd_for_host(uint64_t host);
+// Returns the window's live UiGpu* (opaque void*) for external shared-texture bridges, or NULL.
+void    *ui_win_gpu_for_host(uint64_t host);
 
 // -----------------------------------------------------------------------------
 // C23 UI Automation provider (uia_win.c)
