@@ -542,7 +542,7 @@ pub fn Scene.scroll_to<Msg>(mut w: Scene<Msg>, id: ui.Id, y: f32) -> bool {
 /// Smoothly scrolls vertical scroll node `id` to absolute offset `y` using `spring`, clamped
 /// to its current range. True when a motion is running toward the new offset.
 @budget(max_heap_allocs: 0)
-pub fn Scene.scroll_to_smooth<Msg>(mut w: Scene<Msg>, id: ui.Id, y: f32, spring: ui.motion.Spring) -> bool {
+pub fn Scene.scroll_to_smooth<Msg>(mut w: Scene<Msg>, id: ui.Id, y: f32, spring: motion.Spring) -> bool {
     if !std.f32.is_finite(y) { return false }
     let m = ui.Scene.scroll_metrics(w, id)
     if m.max <= 0.0 { return false }
@@ -550,7 +550,7 @@ pub fn Scene.scroll_to_smooth<Msg>(mut w: Scene<Msg>, id: ui.Id, y: f32, spring:
     let to = ui.engine.clamp(y, m.max)
     let dy = to - from.x
     if std.f32.abs(dy) < 0.05 { return false }
-    let moved = w.eph.scroll_by_spring(id, dy, m.max, w.now_ns, Option<ui.motion.Spring>.Some { value: spring })
+    let moved = w.eph.scroll_by_spring(id, dy, m.max, w.now_ns, Option<motion.Spring>.Some { value: spring })
     if moved { w.scroll_moved = true }
     moved
 }

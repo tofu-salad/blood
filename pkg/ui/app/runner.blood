@@ -723,7 +723,7 @@ pub fn Runner.scroll_to<WinId: std.Eq, Msg>(mut r: ui.app.Runner<WinId, Msg>, id
 /// Smoothly scrolls vertical scroll node `node` in window `id` to offset `y` using `spring`.
 /// Returns true when a scroll motion is running (and the window was invalidated).
 @budget(max_heap_allocs: 0)
-pub fn Runner.scroll_to_smooth<WinId: std.Eq, Msg>(mut r: ui.app.Runner<WinId, Msg>, id: WinId, node: ui.Id, y: f32, spring: ui.motion.Spring) -> bool {
+pub fn Runner.scroll_to_smooth<WinId: std.Eq, Msg>(mut r: ui.app.Runner<WinId, Msg>, id: WinId, node: ui.Id, y: f32, spring: motion.Spring) -> bool {
     match find_live(r, id) {
         .Some(ix) => {
             let moved = ui.Scene.scroll_to_smooth(mut r.live[ix].session.scene, node, y, spring)
