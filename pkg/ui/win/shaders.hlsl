@@ -89,6 +89,8 @@ StructuredBuffer<ImageInst>  images  : register(t5);
 Texture2D<float>             atlas     : register(t6);
 Texture2D<float4>            image_tex : register(t7);
 Texture2D<float4>            atlas_ct  : register(t8);
+StructuredBuffer<float4>     quad_bounds  : register(t9);
+StructuredBuffer<float4>     image_bounds : register(t10);
 
 SamplerState atlas_samp : register(s0);
 SamplerState image_samp : register(s1);
@@ -137,6 +139,17 @@ float clip_coverage(ClipRect cr, float2 pt, float aa) {
     float bl = (cr.radii.w > 0.01 && cr.radii.w < 1e9) ? cr.radii.w : 0.0;
     float max_r = max(max(tl, tr), max(br, bl));
     if (max_r <= 0.01) { return 1.0; }
+    // Single-corner SDF fast path when no corner radius exceeds half the clip box.
+    // Oversized inherited/nested radii fall through to the exact 4-corner CSG check below.
+    float2 half_sz = c.zw * 0.5;
+    if (max_r <= min(half_sz.x, half_sz.y)) {
+        float2 p = pt - (c.xy + half_sz);
+        float2 pair = (p.x > 0.0) ? float2(tr, br) : float2(tl, bl);
+        float r = (p.y > 0.0) ? pair.y : pair.x;
+        float2 q = abs(p) - (half_sz - float2(r, r));
+        float d = length(max(q, float2(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
+        return saturate(0.5 - d / (2.0 * aa));
+    }
     float2 qbox = float2(max(x0 - pt.x, pt.x - x1), max(y0 - pt.y, pt.y - y1));
     float d = length(max(qbox, float2(0.0, 0.0))) + min(max(qbox.x, qbox.y), 0.0);
     if (tl > 0.0 && pt.x < x0 + tl && pt.y < y0 + tl) { d = max(d, length(pt - float2(x0 + tl, y0 + tl)) - tl); }
@@ -652,6 +665,158 @@ float4 vibrancy_fs(QuadVOut inp) : SV_Target0 {
 }
 
 // -----------------------------------------------------------------------------
+// Specialized fast-path quad pipelines (opaque, interior fill, edge shell, gradient)
+// -----------------------------------------------------------------------------
+
+QuadVOut quad_exact_vs(uint vid : SV_VertexID, uint inst_id : SV_InstanceID) {
+    uint iid = base_instance + inst_id;
+    QuadInst q = quads[iid];
+    float2 o = unit_quad(vid);
+    QuadVOut outv;
+    outv.pt = q.rect.xy + o * q.rect.zw;
+    outv.pos = to_ndc(outv.pt);
+    outv.iid = iid;
+    return outv;
+}
+
+float4 quad_opaque_fs(QuadVOut inp) : SV_Target0 {
+    return unpack_f16x4(quads[inp.iid].fill);
+}
+
+float4 quad_fill_fs(QuadVOut inp) : SV_Target0 {
+    QuadInst q = quads[inp.iid];
+    float cov = 1.0;
+    if ((q.flags & 32u) != 0u) {
+        uint cslot = q.flags >> 16u;
+        cov = (cslot < clip_count) ? clip_coverage(clips[cslot], inp.pt, 0.5 / max(scale, 1.0)) : 0.0;
+    } else if (clipped(q.clip, inp.pt)) {
+        cov = 0.0;
+    }
+    return unpack_f16x4(q.fill) * cov;
+}
+
+QuadVOut quad_shell_vs(uint vid : SV_VertexID, uint inst_id : SV_InstanceID) {
+    uint iid = base_instance + inst_id;
+    float4 b = quad_bounds[iid];
+    float2 o = unit_quad(vid);
+    QuadVOut outv;
+    outv.pt = b.xy + o * b.zw;
+    outv.pos = to_ndc(outv.pt);
+    outv.iid = iid;
+    return outv;
+}
+
+float4 quad_shell_fs(QuadVOut inp) : SV_Target0 {
+    QuadInst q = quads[inp.iid];
+    float aa = 0.5 / max(scale, 1.0);
+    float clip_cov = 1.0;
+    if ((q.flags & 32u) != 0u) {
+        uint cslot = q.flags >> 16u;
+        clip_cov = (cslot < clip_count) ? clip_coverage(clips[cslot], inp.pt, aa) : 0.0;
+    } else if (clipped(q.clip, inp.pt)) {
+        clip_cov = 0.0;
+    }
+    float2 half_sz = q.rect.zw * 0.5;
+    float2 p = inp.pt - (q.rect.xy + half_sz);
+    float4 r4 = unpack_f16x4(q.radii);
+    float rad = quad_corner_radius(p, r4);
+    float max_rad = max(max(r4.x, r4.y), max(r4.z, r4.w));
+    float d = sdf_rrect(p, half_sz, rad, false);
+    float fill_cov = saturate(0.5 - d / (2.0 * aa));
+    if (max_rad <= 0.01) {
+        fill_cov = (abs(p.x) <= half_sz.x && abs(p.y) <= half_sz.y) ? 1.0 : 0.0;
+    }
+    float4 bc = float4(0.0, 0.0, 0.0, 0.0);
+    float bw = unpack_f16x4(q.border).x;
+    float4 ink = unpack_f16x4(q.second_ink);
+    if (bw > 0.01 && ink.w > 0.001) {
+        float inner_cov = saturate(0.5 - (d + bw) / (2.0 * aa));
+        bc = ink * saturate(fill_cov - inner_cov);
+    }
+    float4 fill = unpack_f16x4(q.fill);
+    float4 quad_col = bc + fill * max(fill_cov - bc.a, 0.0);
+    return quad_col * clip_cov;
+}
+
+float4 quad_gradient_fs(QuadVOut inp) : SV_Target0 {
+    QuadInst q = quads[inp.iid];
+    float aa = 0.5 / max(scale, 1.0);
+    float clip_cov = 1.0;
+    bool clip_inside = false;
+    if ((q.flags & 32u) != 0u) {
+        uint cslot = q.flags >> 16u;
+        if (cslot >= clip_count) { discard; }
+        ClipRect cr = clips[cslot];
+        float4 c = cr.rect;
+        if (all(c == float4(0.0, 0.0, 0.0, 0.0))) {
+            clip_inside = true;
+        } else {
+            if (!(c.z > 0.0 && c.w > 0.0 && c.z < 1e9 && c.w < 1e9) ||
+                inp.pt.x < c.x || inp.pt.x > c.x + c.z ||
+                inp.pt.y < c.y || inp.pt.y > c.y + c.w) {
+                discard;
+            }
+            float cmax = max(max(cr.radii.x, cr.radii.y), max(cr.radii.z, cr.radii.w));
+            if (cmax <= 0.01) {
+                clip_inside = true;
+            } else {
+                clip_cov = clip_coverage(cr, inp.pt, aa);
+                if (clip_cov <= 0.0005) { discard; }
+            }
+        }
+    } else if (clipped(q.clip, inp.pt)) {
+        discard;
+    } else {
+        clip_inside = true;
+    }
+    float2 half_sz = q.rect.zw * 0.5;
+    float2 p = inp.pt - (q.rect.xy + half_sz);
+    float4 r4 = unpack_f16x4(q.radii);
+    float max_rad = max(max(r4.x, r4.y), max(r4.z, r4.w));
+    float4 gsh = unpack_f16x4(q.shadow);
+    float4 gb = unpack_f16x4(q.border);
+    bool ring_on = gb.x > 0.01 && gsh.y > 0.001;
+    float4 fill = unpack_f16x4(q.fill);
+    float4 second = unpack_f16x4(q.second_ink);
+    float tx = saturate((inp.pt.x - q.rect.x) / max(q.rect.z, 1.0));
+    float ty = saturate((inp.pt.y - q.rect.y) / max(q.rect.w, 1.0));
+    float t = (gsh.x > 0.5) ? ty : tx;
+    if (clip_inside) {
+        if (max_rad <= 0.01) {
+            if (abs(p.x) > half_sz.x || abs(p.y) > half_sz.y) { discard; }
+            if (!ring_on) {
+                float4 gcol = lerp(fill, second, t);
+                if (gcol.a <= 0.0005) { discard; }
+                return float4(ign_dither_srgb(inp.pos.xy, gcol), gcol.a);
+            }
+        } else {
+            float margin = max(max_rad, ring_on ? gb.x : 0.0) + aa;
+            if (abs(p.x) <= half_sz.x - margin && abs(p.y) <= half_sz.y - margin) {
+                float4 gcol = lerp(fill, second, t);
+                if (gcol.a <= 0.0005) { discard; }
+                return float4(ign_dither_srgb(inp.pos.xy, gcol), gcol.a);
+            }
+        }
+    }
+    float rad = quad_corner_radius(p, r4);
+    float d = sdf_rrect(p, half_sz, rad, false);
+    float fill_cov = saturate(0.5 - d / (2.0 * aa));
+    if (max_rad <= 0.01) {
+        fill_cov = (abs(p.x) <= half_sz.x && abs(p.y) <= half_sz.y) ? 1.0 : 0.0;
+    }
+    if (fill_cov <= 0.0005) { discard; }
+    float4 grad = lerp(fill, second, t);
+    float ra = 0.0;
+    if (ring_on) {
+        float ring = saturate(fill_cov - saturate(0.5 - (d + gb.x) / (2.0 * aa)));
+        ra = saturate(gsh.y * ring);
+    }
+    float4 gcol = (float4(ra, ra, ra, ra) + grad * max(fill_cov - ra, 0.0)) * clip_cov;
+    if (gcol.a <= 0.0005) { discard; }
+    return float4(ign_dither_srgb(inp.pos.xy, gcol), gcol.a);
+}
+
+// -----------------------------------------------------------------------------
 // Triangle pipeline
 // -----------------------------------------------------------------------------
 
@@ -1062,6 +1227,41 @@ float4 image_fs(ImageVOut inp) : SV_Target0 {
     float4 out_col = premul * unpack_f16x4(m.tint) * clip_cov;
     if (out_col.a <= 0.0005) { discard; }
     return out_col;
+}
+
+ImageVOut image_split_vs(uint vid : SV_VertexID, uint inst_id : SV_InstanceID) {
+    uint iid = base_instance + inst_id;
+    ImageInst m = images[iid];
+    float4 b = image_bounds[iid];
+    float2 o = unit_quad(vid);
+    ImageVOut outv;
+    outv.pt = b.xy + o * b.zw;
+    outv.pos = to_ndc(outv.pt);
+    float2 f = (outv.pt - m.rect.xy) / max(m.rect.zw, float2(1e-6, 1e-6));
+    outv.uv = lerp(m.uv.xy, m.uv.zw, f);
+    outv.iid = iid;
+    return outv;
+}
+
+float4 image_fast_fs(ImageVOut inp) : SV_Target0 {
+    ImageInst m = images[inp.iid];
+    float4 c = image_tex.SampleLevel(image_samp, inp.uv, 0.0);
+    float4 premul = ((image_flags & 1u) != 0u) ? c : float4(c.rgb * c.a, c.a);
+    return premul * unpack_f16x4(m.tint);
+}
+
+float4 image_clip_fs(ImageVOut inp) : SV_Target0 {
+    ImageInst m = images[inp.iid];
+    float clip_cov = 1.0;
+    if ((m.flags & 32u) != 0u) {
+        uint cslot = m.flags >> 16u;
+        clip_cov = (cslot < clip_count) ? clip_coverage(clips[cslot], inp.pt, 0.5 / max(scale, 1.0)) : 0.0;
+    } else if (clipped(m.clip, inp.pt)) {
+        clip_cov = 0.0;
+    }
+    float4 c = image_tex.SampleLevel(image_samp, inp.uv, 0.0);
+    float4 premul = ((image_flags & 1u) != 0u) ? c : float4(c.rgb * c.a, c.a);
+    return premul * unpack_f16x4(m.tint) * clip_cov;
 }
 
 // -----------------------------------------------------------------------------

@@ -55,9 +55,11 @@ static const GUID UI_IID_IDXGIFactory6 = {
 #define MAX_CLIPS          16384u
 _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLIP_CAP");
 #define MAX_STROKES        4096u
-// Initial triangle/image capacities; each grows per ring slot up to its byte ceiling.
+// Initial triangle/quad/image capacities; each grows per ring slot up to its byte ceiling.
 #define INITIAL_TRIS           4096u
 #define MAX_TRI_INST_BYTES     (2048uLL * 1024uLL * 1024uLL)
+#define INITIAL_DRAW_QUADS     4096u
+#define MAX_QUAD_INST_BYTES    (2048uLL * 1024uLL * 1024uLL)
 #define INITIAL_IMAGE_INSTS    1024u
 #define MAX_IMAGE_INST_BYTES   (2048uLL * 1024uLL * 1024uLL)
 // Per-window CPU shadow-copy budget for re-uploading images[] across DXGI_ERROR_DEVICE_REMOVED.
@@ -71,14 +73,14 @@ _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLI
 #define UPLOAD_FLUSH_OPS   64u
 #define FENCE_PENDING      UINT64_MAX
 
-// Shader-visible SRV descriptor heap layout (1302 slots total, 0 sampler heap):
-//   [0 .. 17]    : RING_COUNT(3) * 6 structured-buffer SRVs (t0..t5 per ring slot)
-//   [18]         : glyph atlas R8_UNORM SRV (t6)
-//   [19]         : dummy 1x1 transparent RGBA8 SRV (safe fallback for t7/t8)
-//   [20 .. 1299] : pooled image/external SRVs (t7), (MAX_IMAGES + UI_MAX_EXTERNAL) * 4 slots
-//   [1300]       : DComp scene target B8G8R8A8_UNORM SRV (t7, presentation resolve pass)
-//   [1301]       : lazy ClearType 3x1 glyph atlas R8G8B8A8_UNORM SRV (t8)
-#define SRV_RING_STRIDE    6u
+// Shader-visible SRV descriptor heap layout (1308 slots total, 0 sampler heap):
+//   [0 .. 23]    : RING_COUNT(3) * 8 structured-buffer SRVs (t0..t5, t9..t10 per ring slot)
+//   [24]         : glyph atlas R8_UNORM SRV (t6)
+//   [25]         : dummy 1x1 transparent RGBA8 SRV (safe fallback for t7/t8)
+//   [26 .. 1305] : pooled image/external SRVs (t7), (MAX_IMAGES + UI_MAX_EXTERNAL) * 4 slots
+//   [1306]       : DComp scene target B8G8R8A8_UNORM SRV (t7, presentation resolve pass)
+//   [1307]       : lazy ClearType 3x1 glyph atlas R8G8B8A8_UNORM SRV (t8)
+#define SRV_RING_STRIDE    8u
 #define SRV_SLOT_ATLAS     (RING_COUNT * SRV_RING_STRIDE)
 #define SRV_SLOT_DUMMY     (SRV_SLOT_ATLAS + 1u)
 #define SRV_SLOT_TEX_POOL  (SRV_SLOT_DUMMY + 1u)
@@ -199,18 +201,38 @@ static uint64_t now_us(void) {
 // -----------------------------------------------------------------------------
 // Process-wide refcounted generation-based ID3D12Device + Root Signature + PSOs
 // -----------------------------------------------------------------------------
+enum {
+    UI_QCLS_HEAVY = 0,    // quad_pso: shadows, squircle, glass, glow, procedural materials
+    UI_QCLS_VIBRANCY,     // vibrancy_pso: kind == 1
+    UI_QCLS_FILL,         // quad_fill_pso: interior fill pieces / blended sharp rects
+    UI_QCLS_OPAQUE,       // quad_opaque_pso: opaque sharp rects/pieces, blend OFF, scissor clip
+    UI_QCLS_GRADIENT,     // quad_gradient_pso: kind == 5 (non-squircle)
+    UI_QCLS_SHELL,        // quad_shell_pso: rounded/bordered boundary pieces
+};
+
+enum {
+    UI_ICLS_FAST = 0,     // image_fast_pso: unclipped or sharp-scissored interior pieces
+    UI_ICLS_CLIP,         // image_clip_pso: rounded clip edge pieces
+};
+
 typedef struct UiWinShared {
     IDXGIFactory6       *factory;
     ID3D12Device        *device;
     ID3D12CommandQueue  *queue;
     ID3D12RootSignature *root_sig;
     ID3D12PipelineState *quad_pso;
+    ID3D12PipelineState *quad_opaque_pso;
+    ID3D12PipelineState *quad_fill_pso;
+    ID3D12PipelineState *quad_shell_pso;
+    ID3D12PipelineState *quad_gradient_pso;
     ID3D12PipelineState *vibrancy_pso;
     ID3D12PipelineState *tri_pso;
     ID3D12PipelineState *glyph_pso;
     ID3D12PipelineState *glyph_ct_pso;
     ID3D12PipelineState *stroke_pso;
     ID3D12PipelineState *image_pso;
+    ID3D12PipelineState *image_fast_pso;
+    ID3D12PipelineState *image_clip_pso;
     ID3D12PipelineState *dcomp_pso;
     bool                 is_warp;
     uint64_t             adapter_luid;
@@ -296,12 +318,18 @@ static void ct_read_cfg(bool *out_os_en, bool *out_bgr, uint32_t *out_contrast, 
 static void shared_destroy(UiWinShared *s) {
     if (!s) return;
     COM_RELEASE(s->dcomp_pso);
+    COM_RELEASE(s->image_clip_pso);
+    COM_RELEASE(s->image_fast_pso);
     COM_RELEASE(s->image_pso);
     COM_RELEASE(s->stroke_pso);
     COM_RELEASE(s->glyph_ct_pso);
     COM_RELEASE(s->glyph_pso);
     COM_RELEASE(s->tri_pso);
     COM_RELEASE(s->vibrancy_pso);
+    COM_RELEASE(s->quad_gradient_pso);
+    COM_RELEASE(s->quad_shell_pso);
+    COM_RELEASE(s->quad_fill_pso);
+    COM_RELEASE(s->quad_opaque_pso);
     COM_RELEASE(s->quad_pso);
     COM_RELEASE(s->root_sig);
     COM_RELEASE(s->queue);
@@ -389,12 +417,21 @@ static ID3D12PipelineState *make_pso(
 }
 
 static bool shared_create_pipelines(UiWinShared *s) {
-    D3D12_DESCRIPTOR_RANGE range_bufs = {
-        .RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-        .NumDescriptors = 6u,
-        .BaseShaderRegister = 0u, // t0..t5
-        .RegisterSpace = 0u,
-        .OffsetInDescriptorsFromTableStart = 0u,
+    D3D12_DESCRIPTOR_RANGE range_bufs[2] = {
+        {
+            .RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            .NumDescriptors = 6u,
+            .BaseShaderRegister = 0u, // t0..t5
+            .RegisterSpace = 0u,
+            .OffsetInDescriptorsFromTableStart = 0u,
+        },
+        {
+            .RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            .NumDescriptors = 2u,
+            .BaseShaderRegister = 9u, // t9..t10 (quad_bounds, image_bounds)
+            .RegisterSpace = 0u,
+            .OffsetInDescriptorsFromTableStart = 6u,
+        },
     };
     D3D12_DESCRIPTOR_RANGE range_atlas = {
         .RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
@@ -431,10 +468,10 @@ static bool shared_create_pipelines(UiWinShared *s) {
     params[1].Descriptor.ShaderRegister = 0u;
     params[1].Descriptor.RegisterSpace = 0u;
     params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-    // [2] Structured buffers table t0..t5 (per ring slot).
+    // [2] Structured buffers table t0..t5 + t9..t10 (per ring slot).
     params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-    params[2].DescriptorTable.NumDescriptorRanges = 1u;
-    params[2].DescriptorTable.pDescriptorRanges = &range_bufs;
+    params[2].DescriptorTable.NumDescriptorRanges = 2u;
+    params[2].DescriptorTable.pDescriptorRanges = range_bufs;
     params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     // [3] Glyph atlas SRV t6.
     params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -494,21 +531,29 @@ static bool shared_create_pipelines(UiWinShared *s) {
     COM_RELEASE(blob);
     if (FAILED(hr) || !s->root_sig) return false;
 
-    s->quad_pso     = make_pso(s->device, s->root_sig, ui_dxil_quad_vs, sizeof(ui_dxil_quad_vs), ui_dxil_quad_fs, sizeof(ui_dxil_quad_fs), UI_BLEND_PREMUL);
-    s->vibrancy_pso = make_pso(s->device, s->root_sig, ui_dxil_quad_vs, sizeof(ui_dxil_quad_vs), ui_dxil_vibrancy_fs, sizeof(ui_dxil_vibrancy_fs), UI_BLEND_VIBRANCY);
-    s->tri_pso      = make_pso(s->device, s->root_sig, ui_dxil_tri_vs, sizeof(ui_dxil_tri_vs), ui_dxil_tri_fs, sizeof(ui_dxil_tri_fs), UI_BLEND_PREMUL);
-    s->glyph_pso    = make_pso(s->device, s->root_sig, ui_dxil_glyph_vs, sizeof(ui_dxil_glyph_vs), ui_dxil_glyph_fs, sizeof(ui_dxil_glyph_fs), UI_BLEND_PREMUL);
-    s->glyph_ct_pso = make_pso(s->device, s->root_sig, ui_dxil_glyph_ct_vs, sizeof(ui_dxil_glyph_ct_vs), ui_dxil_glyph_ct_fs, sizeof(ui_dxil_glyph_ct_fs), UI_BLEND_CLEARTYPE);
-    s->stroke_pso   = make_pso(s->device, s->root_sig, ui_dxil_stroke_vs, sizeof(ui_dxil_stroke_vs), ui_dxil_stroke_fs, sizeof(ui_dxil_stroke_fs), UI_BLEND_PREMUL);
-    s->image_pso    = make_pso(s->device, s->root_sig, ui_dxil_image_vs, sizeof(ui_dxil_image_vs), ui_dxil_image_fs, sizeof(ui_dxil_image_fs), UI_BLEND_PREMUL);
-    s->dcomp_pso    = make_pso_ex(
+    s->quad_pso          = make_pso(s->device, s->root_sig, ui_dxil_quad_vs, sizeof(ui_dxil_quad_vs), ui_dxil_quad_fs, sizeof(ui_dxil_quad_fs), UI_BLEND_PREMUL);
+    s->quad_opaque_pso   = make_pso(s->device, s->root_sig, ui_dxil_quad_exact_vs, sizeof(ui_dxil_quad_exact_vs), ui_dxil_quad_opaque_fs, sizeof(ui_dxil_quad_opaque_fs), UI_BLEND_NONE);
+    s->quad_fill_pso     = make_pso(s->device, s->root_sig, ui_dxil_quad_exact_vs, sizeof(ui_dxil_quad_exact_vs), ui_dxil_quad_fill_fs, sizeof(ui_dxil_quad_fill_fs), UI_BLEND_PREMUL);
+    s->quad_shell_pso    = make_pso(s->device, s->root_sig, ui_dxil_quad_shell_vs, sizeof(ui_dxil_quad_shell_vs), ui_dxil_quad_shell_fs, sizeof(ui_dxil_quad_shell_fs), UI_BLEND_PREMUL);
+    s->quad_gradient_pso = make_pso(s->device, s->root_sig, ui_dxil_quad_vs, sizeof(ui_dxil_quad_vs), ui_dxil_quad_gradient_fs, sizeof(ui_dxil_quad_gradient_fs), UI_BLEND_PREMUL);
+    s->vibrancy_pso      = make_pso(s->device, s->root_sig, ui_dxil_quad_vs, sizeof(ui_dxil_quad_vs), ui_dxil_vibrancy_fs, sizeof(ui_dxil_vibrancy_fs), UI_BLEND_VIBRANCY);
+    s->tri_pso           = make_pso(s->device, s->root_sig, ui_dxil_tri_vs, sizeof(ui_dxil_tri_vs), ui_dxil_tri_fs, sizeof(ui_dxil_tri_fs), UI_BLEND_PREMUL);
+    s->glyph_pso         = make_pso(s->device, s->root_sig, ui_dxil_glyph_vs, sizeof(ui_dxil_glyph_vs), ui_dxil_glyph_fs, sizeof(ui_dxil_glyph_fs), UI_BLEND_PREMUL);
+    s->glyph_ct_pso      = make_pso(s->device, s->root_sig, ui_dxil_glyph_ct_vs, sizeof(ui_dxil_glyph_ct_vs), ui_dxil_glyph_ct_fs, sizeof(ui_dxil_glyph_ct_fs), UI_BLEND_CLEARTYPE);
+    s->stroke_pso        = make_pso(s->device, s->root_sig, ui_dxil_stroke_vs, sizeof(ui_dxil_stroke_vs), ui_dxil_stroke_fs, sizeof(ui_dxil_stroke_fs), UI_BLEND_PREMUL);
+    s->image_pso         = make_pso(s->device, s->root_sig, ui_dxil_image_vs, sizeof(ui_dxil_image_vs), ui_dxil_image_fs, sizeof(ui_dxil_image_fs), UI_BLEND_PREMUL);
+    s->image_fast_pso    = make_pso(s->device, s->root_sig, ui_dxil_image_split_vs, sizeof(ui_dxil_image_split_vs), ui_dxil_image_fast_fs, sizeof(ui_dxil_image_fast_fs), UI_BLEND_PREMUL);
+    s->image_clip_pso    = make_pso(s->device, s->root_sig, ui_dxil_image_split_vs, sizeof(ui_dxil_image_split_vs), ui_dxil_image_clip_fs, sizeof(ui_dxil_image_clip_fs), UI_BLEND_PREMUL);
+    s->dcomp_pso         = make_pso_ex(
         s->device, s->root_sig,
         ui_dxil_dcomp_vs, sizeof(ui_dxil_dcomp_vs),
         ui_dxil_dcomp_fs, sizeof(ui_dxil_dcomp_fs),
         DXGI_FORMAT_B8G8R8A8_UNORM, UI_BLEND_NONE, true, NULL
     );
-    return s->quad_pso && s->vibrancy_pso && s->tri_pso && s->glyph_pso && s->glyph_ct_pso &&
-           s->stroke_pso && s->image_pso && s->dcomp_pso;
+    return s->quad_pso && s->quad_opaque_pso && s->quad_fill_pso && s->quad_shell_pso &&
+           s->quad_gradient_pso && s->vibrancy_pso && s->tri_pso && s->glyph_pso &&
+           s->glyph_ct_pso && s->stroke_pso && s->image_pso && s->image_fast_pso &&
+           s->image_clip_pso && s->dcomp_pso;
 }
 
 static bool env_is_one(const char *name) {
@@ -749,6 +794,10 @@ typedef struct UiLastFrame {
     bool        valid;
     bool        theme_light;
     bool        ct_ready;
+    bool        use_clear_fill;
+    bool        quads_split;
+    bool        imgs_split;
+    float       clear_fill[4];
     uint32_t    ct_params;
     uint32_t    ri;
     uint32_t    clip_cnt;
@@ -756,9 +805,11 @@ typedef struct UiLastFrame {
     uint32_t    ov_max_band;
     uint32_t    base_mask[UI_BAND_MASK_WORDS];
     uint32_t    ov_mask[UI_BAND_MASK_WORDS];
-    uint32_t    base_q, ov_q;
+    uint32_t    base_q, ov_q;       // Unsplit g->quads counts (for ClearType & reload fallback)
+    uint32_t    base_dq, ov_dq;     // Split draw_quads counts
     uint32_t    base_t, ov_t;
-    uint32_t    base_i, ov_i;
+    uint32_t    base_i, ov_i;       // Unsplit g->imgs counts (for invalidation & reload fallback)
+    uint32_t    base_di, ov_di;     // Split draw_imgs counts
     uint32_t    base_s, ov_s;
     uint32_t    base_g, ov_g;
     uint32_t    base_ig, ov_ig;
@@ -814,7 +865,6 @@ struct UiGpu {
     D3D12_GPU_VIRTUAL_ADDRESS   ring_gpu;
     uint64_t                    ring_slot_bytes;
     uint64_t                    off_uni;
-    uint64_t                    off_quads;
     uint64_t                    off_glyphs;
     uint64_t                    off_clips;
     uint64_t                    off_strokes;
@@ -873,7 +923,21 @@ struct UiGpu {
 
     // CPU staging buffers + DirectWrite text engine.
     UiText                     *text;
-    QuadInst                   *quads;
+    QuadInst                   *quads;             // Unsplit caller quads (MAX_QUADS)
+    QuadInst                   *draw_quads;        // Culled/split draw quads (growable)
+    blood_f32x4                *draw_qbounds;      // Per-piece bounds for quad_shell_vs (t9)
+    uint8_t                    *draw_qcls;         // UI_QCLS_*
+    uint8_t                    *draw_qsc_valid;    // 1 if draw_qsc holds a sharp scissor clip
+    D3D12_RECT                 *draw_qsc;          // Precomputed scissor rect (px)
+    uint32_t                    draw_quads_cap;
+    uint64_t                    quad_max_bytes;
+    ID3D12Resource             *quad_buf[RING_COUNT];
+    uint8_t                    *quad_ptr[RING_COUNT];
+    uint32_t                    quad_cap[RING_COUNT];
+    ID3D12Resource             *qbounds_buf[RING_COUNT];
+    uint8_t                    *qbounds_ptr[RING_COUNT];
+    uint32_t                    qbounds_cap[RING_COUNT];
+    bool                        quad_short_reported;
     TriInst                    *tris;
     uint32_t                    tris_cap;
     uint64_t                    tri_max_bytes;
@@ -884,12 +948,21 @@ struct UiGpu {
     GlyphInst                  *glyphs;
     ClipRect                   *clips;
     StrokeInst                 *strokes;
-    ImageInst                  *imgs;
+    ImageInst                  *imgs;              // Unsplit caller images (growable)
     uint32_t                    imgs_cap;
     uint64_t                    image_max_bytes;
+    ImageInst                  *draw_imgs;         // Culled/split draw images (growable)
+    blood_f32x4                *draw_ibounds;      // Per-piece bounds for image_split_vs (t10)
+    uint8_t                    *draw_icls;         // UI_ICLS_*
+    uint8_t                    *draw_isc_valid;    // 1 if draw_isc holds a sharp scissor clip
+    D3D12_RECT                 *draw_isc;          // Precomputed scissor rect (px)
+    uint32_t                    draw_imgs_cap;
     ID3D12Resource             *img_buf[RING_COUNT];
     uint8_t                    *img_ptr[RING_COUNT];
     uint32_t                    img_cap[RING_COUNT];
+    ID3D12Resource             *ibounds_buf[RING_COUNT];
+    uint8_t                    *ibounds_ptr[RING_COUNT];
+    uint32_t                    ibounds_cap[RING_COUNT];
     bool                        image_short_reported;
     uint32_t                    prev_clip_count;
     uint32_t                    icon_run_prefix;
@@ -1939,8 +2012,11 @@ static bool release_gpu_objects(UiGpu *g, bool skip_wait, bool keep_retained) {
     }
     COM_RELEASE(g->ring_buf);
     for (uint32_t i = 0u; i < RING_COUNT; i++) {
+        release_ring_buf(&g->quad_buf[i], &g->quad_ptr[i], &g->quad_cap[i]);
+        release_ring_buf(&g->qbounds_buf[i], &g->qbounds_ptr[i], &g->qbounds_cap[i]);
         release_ring_buf(&g->tri_buf[i], &g->tri_ptr[i], &g->tri_cap[i]);
         release_ring_buf(&g->img_buf[i], &g->img_ptr[i], &g->img_cap[i]);
+        release_ring_buf(&g->ibounds_buf[i], &g->ibounds_ptr[i], &g->ibounds_cap[i]);
     }
     COM_RELEASE(g->cmd);
     for (uint32_t i = 0u; i < RING_COUNT; i++) COM_RELEASE(g->allocs[i]);
@@ -1957,6 +2033,26 @@ typedef struct UiInstSpec {
     uint64_t    max_bytes;
     const char *label;
 } UiInstSpec;
+
+static UiInstSpec quad_inst_spec(const UiGpu *g) {
+    return (UiInstSpec){
+        .initial = INITIAL_DRAW_QUADS,
+        .stride = (uint32_t)sizeof(QuadInst),
+        .srv_off = 0u,
+        .max_bytes = g->quad_max_bytes,
+        .label = "quads",
+    };
+}
+
+static UiInstSpec qbounds_inst_spec(const UiGpu *g) {
+    return (UiInstSpec){
+        .initial = INITIAL_DRAW_QUADS,
+        .stride = (uint32_t)sizeof(blood_f32x4),
+        .srv_off = 6u,
+        .max_bytes = g->quad_max_bytes,
+        .label = "quad bounds",
+    };
+}
 
 static UiInstSpec tri_inst_spec(const UiGpu *g) {
     return (UiInstSpec){
@@ -1975,6 +2071,16 @@ static UiInstSpec image_inst_spec(const UiGpu *g) {
         .srv_off = 5u,
         .max_bytes = g->image_max_bytes,
         .label = "images",
+    };
+}
+
+static UiInstSpec ibounds_inst_spec(const UiGpu *g) {
+    return (UiInstSpec){
+        .initial = INITIAL_IMAGE_INSTS,
+        .stride = (uint32_t)sizeof(blood_f32x4),
+        .srv_off = 7u,
+        .max_bytes = g->image_max_bytes,
+        .label = "image bounds",
     };
 }
 
@@ -2119,7 +2225,6 @@ static bool create_gpu_objects(UiGpu *g) {
     // 3. Persistent triple-buffered UPLOAD ring (every section aligned to 1280 bytes).
     uint64_t off = 0uLL;
     g->off_uni     = off; off = align_up_any(off + 256uLL, RING_ALIGN);
-    g->off_quads   = off; off = align_up_any(off + (uint64_t)MAX_QUADS * sizeof(QuadInst), RING_ALIGN);
     g->off_glyphs  = off; off = align_up_any(off + (uint64_t)MAX_GLYPHS * sizeof(GlyphInst), RING_ALIGN);
     g->off_clips   = off; off = align_up_any(off + (uint64_t)MAX_CLIPS * sizeof(ClipRect), RING_ALIGN);
     g->off_strokes = off; off = align_up_any(off + (uint64_t)MAX_STROKES * sizeof(StrokeInst), RING_ALIGN);
@@ -2131,12 +2236,20 @@ static bool create_gpu_objects(UiGpu *g) {
     if (FAILED(ID3D12Resource_Map(g->ring_buf, 0u, &zero_r, (void **)&g->ring_ptr)) || !g->ring_ptr) return false;
     g->ring_gpu = ID3D12Resource_GetGPUVirtualAddress(g->ring_buf);
 
-    UiInstSpec tri_spec = tri_inst_spec(g);
-    UiInstSpec img_spec = image_inst_spec(g);
+    UiInstSpec quad_spec = quad_inst_spec(g);
+    UiInstSpec qb_spec   = qbounds_inst_spec(g);
+    UiInstSpec tri_spec  = tri_inst_spec(g);
+    UiInstSpec img_spec  = image_inst_spec(g);
+    UiInstSpec ib_spec   = ibounds_inst_spec(g);
     for (uint32_t ri = 0u; ri < RING_COUNT; ri++) {
         uint64_t base = (uint64_t)ri * g->ring_slot_bytes;
         uint32_t s = ri * SRV_RING_STRIDE;
-        write_buf_srv(dev, g->ring_buf, base + g->off_quads,   MAX_QUADS,       sizeof(QuadInst),    srv_cpu(g, s + 0u));
+        if (!grow_inst_ring_buf(
+            g, ri, INITIAL_DRAW_QUADS, &quad_spec, &g->quad_buf[ri], &g->quad_ptr[ri], &g->quad_cap[ri]
+        )) return false;
+        if (!grow_inst_ring_buf(
+            g, ri, INITIAL_DRAW_QUADS, &qb_spec, &g->qbounds_buf[ri], &g->qbounds_ptr[ri], &g->qbounds_cap[ri]
+        )) return false;
         if (!grow_inst_ring_buf(
             g, ri, INITIAL_TRIS, &tri_spec, &g->tri_buf[ri], &g->tri_ptr[ri], &g->tri_cap[ri]
         )) return false;
@@ -2147,7 +2260,12 @@ static bool create_gpu_objects(UiGpu *g) {
             g, ri, INITIAL_IMAGE_INSTS, &img_spec,
             &g->img_buf[ri], &g->img_ptr[ri], &g->img_cap[ri]
         )) return false;
+        if (!grow_inst_ring_buf(
+            g, ri, INITIAL_IMAGE_INSTS, &ib_spec,
+            &g->ibounds_buf[ri], &g->ibounds_ptr[ri], &g->ibounds_cap[ri]
+        )) return false;
     }
+    g->quad_short_reported = false;
     g->tri_short_reported = false;
     g->image_short_reported = false;
 
@@ -2227,19 +2345,37 @@ UiGpu *ui_gpu_create(const UiWinSurface *surf, uint32_t width_pt, uint32_t heigh
     g->scale = (isfinite(scale) && scale >= 0.5f) ? scale : 1.0f;
 
     g->fence_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
-    g->quads    = calloc(MAX_QUADS, sizeof(QuadInst));
-    g->tris     = calloc(INITIAL_TRIS, sizeof(TriInst));
+    g->quads         = calloc(MAX_QUADS, sizeof(QuadInst));
+    g->quad_max_bytes = MAX_QUAD_INST_BYTES;
+    g->draw_quads    = calloc(INITIAL_DRAW_QUADS, sizeof(QuadInst));
+    g->draw_qbounds  = calloc(INITIAL_DRAW_QUADS, sizeof(blood_f32x4));
+    g->draw_qcls     = calloc(INITIAL_DRAW_QUADS, sizeof(uint8_t));
+    g->draw_qsc_valid = calloc(INITIAL_DRAW_QUADS, sizeof(uint8_t));
+    g->draw_qsc      = calloc(INITIAL_DRAW_QUADS, sizeof(D3D12_RECT));
+    if (g->draw_quads && g->draw_qbounds && g->draw_qcls && g->draw_qsc_valid && g->draw_qsc) {
+        g->draw_quads_cap = INITIAL_DRAW_QUADS;
+    }
+    g->tris          = calloc(INITIAL_TRIS, sizeof(TriInst));
     if (g->tris) g->tris_cap = INITIAL_TRIS;
     g->tri_max_bytes = MAX_TRI_INST_BYTES;
-    g->glyphs   = calloc(MAX_GLYPHS, sizeof(GlyphInst));
-    g->clips    = calloc(MAX_CLIPS, sizeof(ClipRect));
-    g->imgs     = calloc(INITIAL_IMAGE_INSTS, sizeof(ImageInst));
+    g->glyphs        = calloc(MAX_GLYPHS, sizeof(GlyphInst));
+    g->clips         = calloc(MAX_CLIPS, sizeof(ClipRect));
+    g->imgs          = calloc(INITIAL_IMAGE_INSTS, sizeof(ImageInst));
     if (g->imgs) g->imgs_cap = INITIAL_IMAGE_INSTS;
     g->image_max_bytes = MAX_IMAGE_INST_BYTES;
-    g->text     = ui_text_create(g->scale);
-    g->shared   = shared_acquire(g->surf.prefer_warp);
+    g->draw_imgs     = calloc(INITIAL_IMAGE_INSTS, sizeof(ImageInst));
+    g->draw_ibounds  = calloc(INITIAL_IMAGE_INSTS, sizeof(blood_f32x4));
+    g->draw_icls     = calloc(INITIAL_IMAGE_INSTS, sizeof(uint8_t));
+    g->draw_isc_valid = calloc(INITIAL_IMAGE_INSTS, sizeof(uint8_t));
+    g->draw_isc      = calloc(INITIAL_IMAGE_INSTS, sizeof(D3D12_RECT));
+    if (g->draw_imgs && g->draw_ibounds && g->draw_icls && g->draw_isc_valid && g->draw_isc) {
+        g->draw_imgs_cap = INITIAL_IMAGE_INSTS;
+    }
+    g->text          = ui_text_create(g->scale);
+    g->shared        = shared_acquire(g->surf.prefer_warp);
 
-    if (!g->fence_ev || !g->quads || !g->tris || !g->glyphs || !g->clips || !g->imgs || !g->text || !g->shared) {
+    if (!g->fence_ev || !g->quads || g->draw_quads_cap == 0u || !g->tris || !g->glyphs ||
+        !g->clips || !g->imgs || g->draw_imgs_cap == 0u || !g->text || !g->shared) {
         ui_gpu_destroy(g);
         return NULL;
     }
@@ -2293,10 +2429,20 @@ void ui_gpu_destroy(UiGpu *g) {
     }
     free(g->ct_quads);
     free(g->strokes);
+    free(g->draw_isc);
+    free(g->draw_isc_valid);
+    free(g->draw_icls);
+    free(g->draw_ibounds);
+    free(g->draw_imgs);
     free(g->imgs);
     free(g->clips);
     free(g->glyphs);
     free(g->tris);
+    free(g->draw_qsc);
+    free(g->draw_qsc_valid);
+    free(g->draw_qcls);
+    free(g->draw_qbounds);
+    free(g->draw_quads);
     free(g->quads);
     free(g);
 }
@@ -2996,16 +3142,461 @@ static void set_draw_cb(
     ID3D12GraphicsCommandList_SetGraphicsRoot32BitConstants(cmd, 0u, 4u, vals, 0u);
 }
 
+static inline bool sc_eq(D3D12_RECT a, D3D12_RECT b) {
+    return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
+}
+
+static void set_scissor_if(ID3D12GraphicsCommandList *cmd, D3D12_RECT *cur, D3D12_RECT want) {
+    if (!sc_eq(*cur, want)) {
+        ID3D12GraphicsCommandList_RSSetScissorRects(cmd, 1u, &want);
+        *cur = want;
+    }
+}
+
+static bool sc_rect_from_clip(const float c[4], float kx, float ky, uint32_t px_w, uint32_t px_h, D3D12_RECT *out) {
+    if (!(c[2] > 0.0f && c[3] > 0.0f && c[2] < 1e9f && c[3] < 1e9f)) return false;
+    if (!isfinite(c[0]) || !isfinite(c[1]) || !isfinite(c[2]) || !isfinite(c[3])) return false;
+    float x0 = c[0] * kx, y0 = c[1] * ky;
+    float x1 = (c[0] + c[2]) * kx, y1 = (c[1] + c[3]) * ky;
+    int64_t l = (int64_t)ceilf(x0 - 0.5f);
+    int64_t t = (int64_t)ceilf(y0 - 0.5f);
+    int64_t r = (int64_t)floorf(x1 - 0.5f) + 1;
+    int64_t b = (int64_t)floorf(y1 - 0.5f) + 1;
+    if (l < 0) l = 0;
+    if (t < 0) t = 0;
+    if (r > (int64_t)px_w) r = (int64_t)px_w;
+    if (b > (int64_t)px_h) b = (int64_t)px_h;
+    if (r <= l || b <= t) return false;
+    *out = (D3D12_RECT){ .left = (LONG)l, .top = (LONG)t, .right = (LONG)r, .bottom = (LONG)b };
+    return true;
+}
+
+static bool resolve_clip_info(
+    uint32_t flags, const blood_f32x4 *inline_clip, const ClipRect *clips, uint32_t fb_cn,
+    float out_c[4], float out_r[4], bool *out_zero, bool *out_soft
+) {
+    memset(out_r, 0, sizeof(float) * 4u);
+    *out_zero = false;
+    *out_soft = false;
+    if ((flags & UI_FLAG_CLIP_INDEX) != 0u) {
+        uint32_t ci = flags >> 16u;
+        if (!clips || ci >= fb_cn) return false;
+        memcpy(out_c, &clips[ci].rect, sizeof(float) * 4u);
+        if (out_c[0] == 0.0f && out_c[1] == 0.0f && out_c[2] == 0.0f && out_c[3] == 0.0f) {
+            *out_zero = true;
+            return true;
+        }
+        if (!(isfinite(out_c[0]) && isfinite(out_c[1]) && isfinite(out_c[2]) && isfinite(out_c[3]) &&
+              out_c[2] > 0.0f && out_c[3] > 0.0f && out_c[2] < 1e9f && out_c[3] < 1e9f)) {
+            return false;
+        }
+        float raw_r[4];
+        memcpy(raw_r, &clips[ci].radii, sizeof(raw_r));
+        float max_r = 0.0f;
+        for (uint32_t k = 0u; k < 4u; k++) {
+            out_r[k] = (isfinite(raw_r[k]) && raw_r[k] > 0.01f && raw_r[k] < 1e9f) ? raw_r[k] : 0.0f;
+            if (out_r[k] > max_r) max_r = out_r[k];
+        }
+        *out_soft = (max_r > 0.01f);
+        return true;
+    }
+    memcpy(out_c, inline_clip, sizeof(float) * 4u);
+    if (out_c[0] == 0.0f && out_c[1] == 0.0f && out_c[2] == 0.0f && out_c[3] == 0.0f) {
+        *out_zero = true;
+        return true;
+    }
+    if (!(out_c[2] > 0.0f && out_c[3] > 0.0f)) return false;
+    return true;
+}
+
+static bool grow_draw_quads(UiGpu *g, uint32_t need) {
+    if (need <= g->draw_quads_cap) return true;
+    uint32_t next = next_inst_cap(g->draw_quads_cap, need, INITIAL_DRAW_QUADS, (uint32_t)sizeof(QuadInst), g->quad_max_bytes);
+    if (next <= g->draw_quads_cap) return false;
+    QuadInst *nq = realloc(g->draw_quads, (size_t)next * sizeof(QuadInst));
+    if (!nq) return false;
+    g->draw_quads = nq;
+    blood_f32x4 *nb = realloc(g->draw_qbounds, (size_t)next * sizeof(blood_f32x4));
+    if (!nb) return false;
+    g->draw_qbounds = nb;
+    uint8_t *nc = realloc(g->draw_qcls, (size_t)next * sizeof(uint8_t));
+    if (!nc) return false;
+    g->draw_qcls = nc;
+    uint8_t *nsv = realloc(g->draw_qsc_valid, (size_t)next * sizeof(uint8_t));
+    if (!nsv) return false;
+    g->draw_qsc_valid = nsv;
+    D3D12_RECT *ns = realloc(g->draw_qsc, (size_t)next * sizeof(D3D12_RECT));
+    if (!ns) return false;
+    g->draw_qsc = ns;
+    g->draw_quads_cap = next;
+    return true;
+}
+
+static bool grow_draw_imgs(UiGpu *g, uint32_t need) {
+    if (need <= g->draw_imgs_cap) return true;
+    uint32_t next = next_inst_cap(g->draw_imgs_cap, need, INITIAL_IMAGE_INSTS, (uint32_t)sizeof(ImageInst), g->image_max_bytes);
+    if (next <= g->draw_imgs_cap) return false;
+    ImageInst *nm = realloc(g->draw_imgs, (size_t)next * sizeof(ImageInst));
+    if (!nm) return false;
+    g->draw_imgs = nm;
+    blood_f32x4 *nb = realloc(g->draw_ibounds, (size_t)next * sizeof(blood_f32x4));
+    if (!nb) return false;
+    g->draw_ibounds = nb;
+    uint8_t *nc = realloc(g->draw_icls, (size_t)next * sizeof(uint8_t));
+    if (!nc) return false;
+    g->draw_icls = nc;
+    uint8_t *nsv = realloc(g->draw_isc_valid, (size_t)next * sizeof(uint8_t));
+    if (!nsv) return false;
+    g->draw_isc_valid = nsv;
+    D3D12_RECT *ns = realloc(g->draw_isc, (size_t)next * sizeof(D3D12_RECT));
+    if (!ns) return false;
+    g->draw_isc = ns;
+    g->draw_imgs_cap = next;
+    return true;
+}
+
+static bool emit_draw_quad(
+    UiGpu *g, uint32_t *out_n, const QuadInst *q, blood_f32x4 bounds,
+    uint8_t cls, bool sc_valid, D3D12_RECT sc
+) {
+    if (*out_n >= g->draw_quads_cap && !grow_draw_quads(g, *out_n + 16u)) {
+        report_inst_short(&g->quad_short_reported, "quads", g->draw_quads_cap, *out_n + 1u);
+        return false;
+    }
+    uint32_t idx = (*out_n)++;
+    g->draw_quads[idx] = *q;
+    g->draw_qbounds[idx] = bounds;
+    g->draw_qcls[idx] = cls;
+    g->draw_qsc_valid[idx] = sc_valid ? 1u : 0u;
+    g->draw_qsc[idx] = sc;
+    return true;
+}
+
+static inline void unpack_f16x4_cpu(const blood_f16x4 *v, float out[4]);
+
+static void split_quads_for_draw(
+    UiGpu *g, uint32_t base_q, uint32_t total_q, uint32_t fb_cn,
+    float kx, float ky, bool allow_split, bool allow_clear_elide,
+    bool has_earlier_band0_draws,
+    uint32_t *out_base_dq, uint32_t *out_ov_dq,
+    bool *out_use_clear, float out_clear[4]
+) {
+    *out_base_dq = 0u;
+    *out_ov_dq = 0u;
+    *out_use_clear = false;
+    if (total_q == 0u) return;
+    uint32_t out_n = 0u;
+    const float aa = 0.5f / fmaxf(g->scale, 1.0f);
+    const D3D12_RECT zero_sc = { 0, 0, 0, 0 };
+    const float vp_w = (float)g->width_pt;
+    const float vp_h = (float)g->height_pt;
+
+    for (uint32_t i = 0u; i < total_q; i++) {
+        if (i == base_q) *out_base_dq = out_n;
+        const QuadInst *q = &g->quads[i];
+        if (!allow_split) {
+            uint8_t cls = (q->kind == 1u) ? UI_QCLS_VIBRANCY : UI_QCLS_HEAVY;
+            (void)emit_draw_quad(g, &out_n, q, q->rect, cls, false, zero_sc);
+            continue;
+        }
+        float rect[4] = { q->rect[0], q->rect[1], q->rect[2], q->rect[3] };
+        if (!isfinite(rect[0]) || !isfinite(rect[1]) || !isfinite(rect[2]) || !isfinite(rect[3]) ||
+            !(rect[2] > 0.0f && rect[3] > 0.0f)) {
+            continue;
+        }
+        float clip[4], clip_r[4];
+        bool clip_zero = false, clip_soft = false;
+        if (!resolve_clip_info(q->flags, &q->clip, g->clips, fb_cn, clip, clip_r, &clip_zero, &clip_soft)) {
+            continue;
+        }
+        bool has_sc = false;
+        D3D12_RECT sc = zero_sc;
+        if (!clip_zero && !clip_soft) {
+            bool huge_inline = ((q->flags & UI_FLAG_CLIP_INDEX) == 0u) &&
+                               (!isfinite(clip[0]) || !isfinite(clip[1]) ||
+                                !(clip[2] < 1e9f && clip[3] < 1e9f));
+            if (!huge_inline) {
+                if (!sc_rect_from_clip(clip, kx, ky, g->px_w, g->px_h, &sc)) continue;
+                has_sc = true;
+            }
+        }
+        float radii[4], border[4], fill[4], second[4], shadow[4];
+        unpack_f16x4_cpu(&q->radii, radii);
+        unpack_f16x4_cpu(&q->border, border);
+        unpack_f16x4_cpu(&q->fill, fill);
+        unpack_f16x4_cpu(&q->second_ink, second);
+        unpack_f16x4_cpu(&q->shadow, shadow);
+
+        if (q->kind == 1u) {
+            (void)emit_draw_quad(g, &out_n, q, q->rect, UI_QCLS_VIBRANCY, false, zero_sc);
+            continue;
+        }
+        if (q->kind == 0u) {
+            bool border_active = border[0] > 0.01f && second[3] > 0.001f;
+            bool shadow_active = shadow[0] > 0.01f && shadow[3] > 0.001f;
+            if (fill[3] <= 0.0005f && !border_active && !shadow_active) continue;
+            bool squircle = (q->flags & 1u) != 0u;
+            if (!squircle && !shadow_active) {
+                float max_rad = fmaxf(fmaxf(radii[0], radii[1]), fmaxf(radii[2], radii[3]));
+                bool opaque_ok = fill[3] >= 0.9995f && !clip_soft;
+                if (!border_active && max_rad <= 0.01f) {
+                    if (allow_clear_elide && !*out_use_clear && !has_earlier_band0_draws &&
+                        i == 0u && i < base_q && ui_draw_band(q->flags) == 0u &&
+                        opaque_ok && rect[0] <= 0.5f && rect[1] <= 0.5f &&
+                        rect[0] + rect[2] >= vp_w - 0.5f && rect[1] + rect[3] >= vp_h - 0.5f &&
+                        (clip_zero || (clip[0] <= 0.5f && clip[1] <= 0.5f &&
+                                       clip[0] + clip[2] >= vp_w - 0.5f && clip[1] + clip[3] >= vp_h - 0.5f))) {
+                        *out_use_clear = true;
+                        out_clear[0] = fill[0] > 0.0f ? fill[0] : 0.0f;
+                        out_clear[1] = fill[1] > 0.0f ? fill[1] : 0.0f;
+                        out_clear[2] = fill[2] > 0.0f ? fill[2] : 0.0f;
+                        out_clear[3] = 1.0f;
+                        continue;
+                    }
+                    uint8_t cls = opaque_ok ? UI_QCLS_OPAQUE : UI_QCLS_FILL;
+                    (void)emit_draw_quad(g, &out_n, q, q->rect, cls, has_sc, sc);
+                    continue;
+                }
+                float t = (border_active ? border[0] : 0.0f) + aa;
+                const float P = 1.5f;
+                float x = rect[0], y = rect[1], w = rect[2], h = rect[3];
+                float outerL = x - P, outerT = y - P, outerR = x + w + P, outerB = y + h + P;
+                float x0i = x + t, y0i = y + t, x1i = x + w - t, y1i = y + h - t;
+                bool fill_visible = fill[3] > 0.0005f;
+                if (!(x1i > x0i && y1i > y0i)) {
+                    blood_f32x4 b = { outerL, outerT, outerR - outerL, outerB - outerT };
+                    (void)emit_draw_quad(g, &out_n, q, b, UI_QCLS_SHELL, has_sc, sc);
+                    continue;
+                }
+                float min_half = fminf(w, h) * 0.5f;
+                float rc[4];
+                for (uint32_t k = 0u; k < 4u; k++) rc[k] = fminf(fmaxf(radii[k], 0.0f), min_half);
+                float Rtl = fmaxf(rc[0] - t, 0.0f);
+                float Rtr = fmaxf(rc[1] - t, 0.0f);
+                float Rbr = fmaxf(rc[2] - t, 0.0f);
+                float Rbl = fmaxf(rc[3] - t, 0.0f);
+                float RmaxL = fmaxf(Rtl, Rbl), RmaxR = fmaxf(Rtr, Rbr);
+                float RmaxT = fmaxf(Rtl, Rtr), RmaxB = fmaxf(Rbl, Rbr);
+                float xLarm = x0i + RmaxL, xRarm = x1i - RmaxR;
+                float yTarm = y0i + RmaxT, yBarm = y1i - RmaxB;
+                uint8_t icls = opaque_ok ? UI_QCLS_OPAQUE : UI_QCLS_FILL;
+                QuadInst iq = *q;
+                memset(&iq.radii, 0, sizeof(iq.radii));
+                memset(&iq.border, 0, sizeof(iq.border));
+                memset(&iq.second_ink, 0, sizeof(iq.second_ink));
+                memset(&iq.shadow, 0, sizeof(iq.shadow));
+#define UI_EMIT_Q_INT(px, py, pw, ph) do { \
+                    if (fill_visible && (pw) > 0.0f && (ph) > 0.0f) { \
+                        iq.rect = (blood_f32x4){ (px), (py), (pw), (ph) }; \
+                        (void)emit_draw_quad(g, &out_n, &iq, iq.rect, icls, has_sc, sc); \
+                    } \
+                } while (0)
+#define UI_EMIT_Q_SHELL(px, py, pw, ph) do { \
+                    if ((pw) > 0.0f && (ph) > 0.0f) { \
+                        blood_f32x4 sb = { (px), (py), (pw), (ph) }; \
+                        (void)emit_draw_quad(g, &out_n, q, sb, UI_QCLS_SHELL, has_sc, sc); \
+                    } \
+                } while (0)
+                if (xRarm > xLarm && yBarm > yTarm) {
+                    UI_EMIT_Q_INT(xLarm, y0i, xRarm - xLarm, y1i - y0i);
+                    UI_EMIT_Q_INT(x0i, yTarm, xLarm - x0i, yBarm - yTarm);
+                    UI_EMIT_Q_INT(xRarm, yTarm, x1i - xRarm, yBarm - yTarm);
+                    UI_EMIT_Q_SHELL(outerL, outerT, xLarm - outerL, yTarm - outerT);
+                    UI_EMIT_Q_SHELL(xRarm, outerT, outerR - xRarm, yTarm - outerT);
+                    UI_EMIT_Q_SHELL(outerL, yBarm, xLarm - outerL, outerB - yBarm);
+                    UI_EMIT_Q_SHELL(xRarm, yBarm, outerR - xRarm, outerB - yBarm);
+                    UI_EMIT_Q_SHELL(xLarm, outerT, xRarm - xLarm, y0i - outerT);
+                    UI_EMIT_Q_SHELL(xLarm, y1i, xRarm - xLarm, outerB - y1i);
+                    UI_EMIT_Q_SHELL(outerL, yTarm, x0i - outerL, yBarm - yTarm);
+                    UI_EMIT_Q_SHELL(x1i, yTarm, outerR - x1i, yBarm - yTarm);
+                } else if (xRarm > xLarm) {
+                    UI_EMIT_Q_INT(xLarm, y0i, xRarm - xLarm, y1i - y0i);
+                    UI_EMIT_Q_SHELL(outerL, outerT, xLarm - outerL, outerB - outerT);
+                    UI_EMIT_Q_SHELL(xRarm, outerT, outerR - xRarm, outerB - outerT);
+                    UI_EMIT_Q_SHELL(xLarm, outerT, xRarm - xLarm, y0i - outerT);
+                    UI_EMIT_Q_SHELL(xLarm, y1i, xRarm - xLarm, outerB - y1i);
+                } else if (yBarm > yTarm) {
+                    UI_EMIT_Q_INT(x0i, yTarm, x1i - x0i, yBarm - yTarm);
+                    UI_EMIT_Q_SHELL(outerL, outerT, outerR - outerL, yTarm - outerT);
+                    UI_EMIT_Q_SHELL(outerL, yBarm, outerR - outerL, outerB - yBarm);
+                    UI_EMIT_Q_SHELL(outerL, yTarm, x0i - outerL, yBarm - yTarm);
+                    UI_EMIT_Q_SHELL(x1i, yTarm, outerR - x1i, yBarm - yTarm);
+                } else {
+                    blood_f32x4 sb = { outerL, outerT, outerR - outerL, outerB - outerT };
+                    (void)emit_draw_quad(g, &out_n, q, sb, UI_QCLS_SHELL, has_sc, sc);
+                }
+#undef UI_EMIT_Q_INT
+#undef UI_EMIT_Q_SHELL
+                continue;
+            }
+        } else if (q->kind == 5u) {
+            if (fill[3] <= 0.0005f && second[3] <= 0.0005f) continue;
+            if ((q->flags & 1u) == 0u) {
+                (void)emit_draw_quad(g, &out_n, q, q->rect, UI_QCLS_GRADIENT, has_sc, sc);
+                continue;
+            }
+        }
+        (void)emit_draw_quad(g, &out_n, q, q->rect, UI_QCLS_HEAVY, false, zero_sc);
+    }
+    if (base_q >= total_q) *out_base_dq = out_n;
+    *out_ov_dq = out_n - *out_base_dq;
+}
+
+static bool emit_draw_img(
+    UiGpu *g, uint32_t *out_n, const ImageInst *m,
+    float px, float py, float pw, float ph,
+    float ix0, float iy0, float ix1, float iy1,
+    uint8_t cls, bool sc_valid, D3D12_RECT sc
+) {
+    float x0 = fmaxf(px, ix0), y0 = fmaxf(py, iy0);
+    float x1 = fminf(px + pw, ix1), y1 = fminf(py + ph, iy1);
+    if (!(x1 > x0 && y1 > y0)) return true;
+    if (*out_n >= g->draw_imgs_cap && !grow_draw_imgs(g, *out_n + 16u)) {
+        report_inst_short(&g->image_short_reported, "images", g->draw_imgs_cap, *out_n + 1u);
+        return false;
+    }
+    uint32_t idx = (*out_n)++;
+    g->draw_imgs[idx] = *m;
+    g->draw_ibounds[idx] = (blood_f32x4){ x0, y0, x1 - x0, y1 - y0 };
+    g->draw_icls[idx] = cls;
+    g->draw_isc_valid[idx] = sc_valid ? 1u : 0u;
+    g->draw_isc[idx] = sc;
+    return true;
+}
+
+static void split_images_for_draw(
+    UiGpu *g, uint32_t base_i, uint32_t total_i, uint32_t fb_cn,
+    float kx, float ky, bool allow_split,
+    uint32_t *out_base_di, uint32_t *out_ov_di
+) {
+    *out_base_di = 0u;
+    *out_ov_di = 0u;
+    if (total_i == 0u) return;
+    uint32_t out_n = 0u;
+    const float aa = 0.5f / fmaxf(g->scale, 1.0f);
+    const D3D12_RECT zero_sc = { 0, 0, 0, 0 };
+
+    for (uint32_t i = 0u; i < total_i; i++) {
+        if (i == base_i) *out_base_di = out_n;
+        const ImageInst *m = &g->imgs[i];
+        float rx = m->rect[0], ry = m->rect[1], rw = m->rect[2], rh = m->rect[3];
+        if (!allow_split) {
+            (void)emit_draw_img(g, &out_n, m, rx, ry, rw, rh, rx, ry, rx + rw, ry + rh, UI_ICLS_CLIP, false, zero_sc);
+            continue;
+        }
+        if (!isfinite(rx) || !isfinite(ry) || !isfinite(rw) || !isfinite(rh) ||
+            !(rw > 0.0f && rh > 0.0f)) {
+            continue;
+        }
+        float ix0 = rx, iy0 = ry, ix1 = rx + rw, iy1 = ry + rh;
+        float clip[4], clip_r[4];
+        bool clip_zero = false, clip_soft = false;
+        if (!resolve_clip_info(m->flags, &m->clip, g->clips, fb_cn, clip, clip_r, &clip_zero, &clip_soft)) {
+            continue;
+        }
+        if (clip_zero) {
+            (void)emit_draw_img(g, &out_n, m, rx, ry, rw, rh, ix0, iy0, ix1, iy1, UI_ICLS_FAST, false, zero_sc);
+            continue;
+        }
+        D3D12_RECT sc = zero_sc;
+        if (!clip_soft) {
+            bool huge_inline = ((m->flags & UI_FLAG_CLIP_INDEX) == 0u) &&
+                               (!isfinite(clip[0]) || !isfinite(clip[1]) ||
+                                !(clip[2] < 1e9f && clip[3] < 1e9f));
+            if (huge_inline) {
+                (void)emit_draw_img(g, &out_n, m, rx, ry, rw, rh, ix0, iy0, ix1, iy1, UI_ICLS_CLIP, false, zero_sc);
+                continue;
+            }
+            if (!sc_rect_from_clip(clip, kx, ky, g->px_w, g->px_h, &sc)) continue;
+            (void)emit_draw_img(g, &out_n, m, rx, ry, rw, rh, ix0, iy0, ix1, iy1, UI_ICLS_FAST, true, sc);
+            continue;
+        }
+        float cx = clip[0], cy = clip[1], cw = clip[2], ch = clip[3];
+        float t = aa;
+        float x0i = cx + t, y0i = cy + t, x1i = cx + cw - t, y1i = cy + ch - t;
+        if (!(x1i > x0i && y1i > y0i)) {
+            (void)emit_draw_img(g, &out_n, m, rx, ry, rw, rh, ix0, iy0, ix1, iy1, UI_ICLS_CLIP, false, zero_sc);
+            continue;
+        }
+        float min_half = fminf(cw, ch) * 0.5f;
+        float rc[4];
+        for (uint32_t k = 0u; k < 4u; k++) rc[k] = fminf(fmaxf(clip_r[k], 0.0f), min_half);
+        float Rtl = fmaxf(rc[0] - t, 0.0f), Rtr = fmaxf(rc[1] - t, 0.0f);
+        float Rbr = fmaxf(rc[2] - t, 0.0f), Rbl = fmaxf(rc[3] - t, 0.0f);
+        float RmaxL = fmaxf(Rtl, Rbl), RmaxR = fmaxf(Rtr, Rbr);
+        float RmaxT = fmaxf(Rtl, Rtr), RmaxB = fmaxf(Rbl, Rbr);
+        float xLarm = x0i + RmaxL, xRarm = x1i - RmaxR;
+        float yTarm = y0i + RmaxT, yBarm = y1i - RmaxB;
+#define UI_EMIT_I(px, py, pw, ph, cls) \
+        (void)emit_draw_img(g, &out_n, m, (px), (py), (pw), (ph), ix0, iy0, ix1, iy1, (cls), false, zero_sc)
+        if (xRarm > xLarm && yBarm > yTarm) {
+            UI_EMIT_I(xLarm, y0i, xRarm - xLarm, y1i - y0i, UI_ICLS_FAST);
+            UI_EMIT_I(x0i, yTarm, xLarm - x0i, yBarm - yTarm, UI_ICLS_FAST);
+            UI_EMIT_I(xRarm, yTarm, x1i - xRarm, yBarm - yTarm, UI_ICLS_FAST);
+            UI_EMIT_I(cx, cy, xLarm - cx, yTarm - cy, UI_ICLS_CLIP);
+            UI_EMIT_I(xRarm, cy, cx + cw - xRarm, yTarm - cy, UI_ICLS_CLIP);
+            UI_EMIT_I(cx, yBarm, xLarm - cx, cy + ch - yBarm, UI_ICLS_CLIP);
+            UI_EMIT_I(xRarm, yBarm, cx + cw - xRarm, cy + ch - yBarm, UI_ICLS_CLIP);
+            UI_EMIT_I(xLarm, cy, xRarm - xLarm, y0i - cy, UI_ICLS_CLIP);
+            UI_EMIT_I(xLarm, y1i, xRarm - xLarm, cy + ch - y1i, UI_ICLS_CLIP);
+            UI_EMIT_I(cx, yTarm, x0i - cx, yBarm - yTarm, UI_ICLS_CLIP);
+            UI_EMIT_I(x1i, yTarm, cx + cw - x1i, yBarm - yTarm, UI_ICLS_CLIP);
+        } else if (xRarm > xLarm) {
+            UI_EMIT_I(xLarm, y0i, xRarm - xLarm, y1i - y0i, UI_ICLS_FAST);
+            UI_EMIT_I(cx, cy, xLarm - cx, ch, UI_ICLS_CLIP);
+            UI_EMIT_I(xRarm, cy, cx + cw - xRarm, ch, UI_ICLS_CLIP);
+            UI_EMIT_I(xLarm, cy, xRarm - xLarm, y0i - cy, UI_ICLS_CLIP);
+            UI_EMIT_I(xLarm, y1i, xRarm - xLarm, cy + ch - y1i, UI_ICLS_CLIP);
+        } else if (yBarm > yTarm) {
+            UI_EMIT_I(x0i, yTarm, x1i - x0i, yBarm - yTarm, UI_ICLS_FAST);
+            UI_EMIT_I(cx, cy, cw, yTarm - cy, UI_ICLS_CLIP);
+            UI_EMIT_I(cx, yBarm, cw, cy + ch - yBarm, UI_ICLS_CLIP);
+            UI_EMIT_I(cx, yTarm, x0i - cx, yBarm - yTarm, UI_ICLS_CLIP);
+            UI_EMIT_I(x1i, yTarm, cx + cw - x1i, yBarm - yTarm, UI_ICLS_CLIP);
+        } else {
+            UI_EMIT_I(rx, ry, rw, rh, UI_ICLS_CLIP);
+        }
+#undef UI_EMIT_I
+    }
+    if (base_i >= total_i) *out_base_di = out_n;
+    *out_ov_di = out_n - *out_base_di;
+}
+
+static ID3D12PipelineState *quad_pso_for_cls(const UiGpu *g, const UiPsoSet *psos, uint8_t cls, bool use_fast) {
+    if (!use_fast) {
+        return (cls == UI_QCLS_VIBRANCY) ? psos->pso[UI_PSO_VIBRANCY] : psos->pso[UI_PSO_QUAD];
+    }
+    switch (cls) {
+        case UI_QCLS_VIBRANCY: return psos->pso[UI_PSO_VIBRANCY];
+        case UI_QCLS_OPAQUE:   return g->shared->quad_opaque_pso;
+        case UI_QCLS_FILL:     return g->shared->quad_fill_pso;
+        case UI_QCLS_SHELL:    return g->shared->quad_shell_pso;
+        case UI_QCLS_GRADIENT: return g->shared->quad_gradient_pso;
+        default:               return psos->pso[UI_PSO_QUAD];
+    }
+}
+
 static void draw_quads(
     UiGpu *g, ID3D12GraphicsCommandList *cmd, const UiPsoSet *psos,
-    uint32_t first, uint32_t count, uint32_t clip_cnt
+    uint32_t first, uint32_t count, uint32_t clip_cnt,
+    bool use_fast, D3D12_RECT full_sc, D3D12_RECT *cur_sc
 ) {
+    if (count == 0u) return;
     uint32_t i = first, end = first + count;
     while (i < end) {
-        bool is_vib = (g->quads[i].kind == 1u);
+        uint8_t cls = use_fast ? g->draw_qcls[i] : ((g->quads[i].kind == 1u) ? UI_QCLS_VIBRANCY : UI_QCLS_HEAVY);
+        bool sc_on = use_fast && g->draw_qsc_valid[i] != 0u;
+        D3D12_RECT want_sc = sc_on ? g->draw_qsc[i] : full_sc;
         uint32_t j = i + 1u;
-        while (j < end && (g->quads[j].kind == 1u) == is_vib) j++;
-        ID3D12GraphicsCommandList_SetPipelineState(cmd, is_vib ? psos->pso[UI_PSO_VIBRANCY] : psos->pso[UI_PSO_QUAD]);
+        while (j < end) {
+            uint8_t ncls = use_fast ? g->draw_qcls[j] : ((g->quads[j].kind == 1u) ? UI_QCLS_VIBRANCY : UI_QCLS_HEAVY);
+            if (ncls != cls) break;
+            bool nsc_on = use_fast && g->draw_qsc_valid[j] != 0u;
+            if (nsc_on != sc_on || (sc_on && !sc_eq(g->draw_qsc[j], want_sc))) break;
+            j++;
+        }
+        set_scissor_if(cmd, cur_sc, want_sc);
+        ID3D12GraphicsCommandList_SetPipelineState(cmd, quad_pso_for_cls(g, psos, cls, use_fast));
         set_draw_cb(cmd, i, clip_cnt, 0u, 0u);
         ID3D12GraphicsCommandList_DrawInstanced(cmd, 6u, j - i, 0u, i);
         i = j;
@@ -3048,15 +3639,31 @@ static void draw_glyphs(
 
 static void draw_images(
     UiGpu *g, ID3D12GraphicsCommandList *cmd, const UiPsoSet *psos,
-    uint32_t first, uint32_t count, uint32_t clip_cnt
+    uint32_t first, uint32_t count, uint32_t clip_cnt,
+    bool use_fast, D3D12_RECT full_sc, D3D12_RECT *cur_sc
 ) {
     if (count == 0u) return;
-    ID3D12GraphicsCommandList_SetPipelineState(cmd, psos->pso[UI_PSO_IMAGE]);
+    if (!use_fast) {
+        set_scissor_if(cmd, cur_sc, full_sc);
+        ID3D12GraphicsCommandList_SetPipelineState(cmd, psos->pso[UI_PSO_IMAGE]);
+    }
+    ID3D12PipelineState *cur_pso = use_fast ? NULL : psos->pso[UI_PSO_IMAGE];
+    const ImageInst *src = use_fast ? g->draw_imgs : g->imgs;
     uint32_t i = first, end = first + count;
     while (i < end) {
-        uint32_t raw = g->imgs[i].image;
+        uint32_t raw = src[i].image;
+        uint8_t cls = use_fast ? g->draw_icls[i] : UI_ICLS_CLIP;
+        bool sc_on = use_fast && g->draw_isc_valid[i] != 0u;
+        D3D12_RECT want_sc = sc_on ? g->draw_isc[i] : full_sc;
         uint32_t j = i + 1u;
-        while (j < end && g->imgs[j].image == raw) j++;
+        while (j < end && src[j].image == raw) {
+            if (use_fast) {
+                if (g->draw_icls[j] != cls) break;
+                bool nsc_on = g->draw_isc_valid[j] != 0u;
+                if (nsc_on != sc_on || (sc_on && !sc_eq(g->draw_isc[j], want_sc))) break;
+            }
+            j++;
+        }
         uint32_t srv_slot = 0u;
         uint32_t img_flags = 0u;
         if ((raw & UI_IMAGE_EXTERNAL) != 0u) {
@@ -3071,6 +3678,16 @@ static void draw_images(
             g->drawn_img_mask[(raw - 1u) >> 6] |= 1uLL << ((raw - 1u) & 63u);
         }
         if (srv_slot != 0u) {
+            if (use_fast) {
+                ID3D12PipelineState *want_pso = (cls == UI_ICLS_FAST)
+                    ? g->shared->image_fast_pso
+                    : g->shared->image_clip_pso;
+                if (cur_pso != want_pso) {
+                    ID3D12GraphicsCommandList_SetPipelineState(cmd, want_pso);
+                    cur_pso = want_pso;
+                }
+            }
+            set_scissor_if(cmd, cur_sc, want_sc);
             ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(cmd, 4u, srv_gpu(g, srv_slot));
             set_draw_cb(cmd, i, clip_cnt, img_flags, 0u);
             ID3D12GraphicsCommandList_DrawInstanced(cmd, 6u, j - i, 0u, i);
@@ -3181,12 +3798,17 @@ static void draw_layer(
     const UiGlyphBand *ig_bands, uint32_t ig_band_n,
     uint32_t g_first, uint32_t g_count,
     const UiGlyphBand *g_bands, uint32_t g_band_n,
-    uint32_t clip_cnt, bool use_ct, uint32_t ct_params
+    uint32_t clip_cnt, bool use_ct, uint32_t ct_params,
+    bool use_fast_quads, bool use_fast_imgs, D3D12_RECT full_sc, D3D12_RECT *cur_sc
 ) {
+    const QuadInst *q_src = use_fast_quads ? g->draw_quads : g->quads;
+    const ImageInst *i_src = use_fast_imgs ? g->draw_imgs : g->imgs;
     if (max_band == 0u) {
-        draw_quads(g, cmd, psos, q_first, q_count, clip_cnt);
+        draw_quads(g, cmd, psos, q_first, q_count, clip_cnt, use_fast_quads, full_sc, cur_sc);
+        set_scissor_if(cmd, cur_sc, full_sc);
         draw_simple(cmd, psos->pso[UI_PSO_TRI], t_first, t_count, clip_cnt);
-        draw_images(g, cmd, psos, i_first, i_count, clip_cnt);
+        draw_images(g, cmd, psos, i_first, i_count, clip_cnt, use_fast_imgs, full_sc, cur_sc);
+        set_scissor_if(cmd, cur_sc, full_sc);
         draw_simple(cmd, psos->pso[UI_PSO_STROKE], s_first, s_count, clip_cnt);
         draw_simple(cmd, psos->pso[UI_PSO_GLYPH], ig_first, ig_count, clip_cnt);
         draw_glyphs(g, cmd, psos, g_first, g_count, clip_cnt, use_ct, ct_params);
@@ -3197,34 +3819,39 @@ static void draw_layer(
     uint32_t ii = i_first, ie = i_first + i_count;
     uint32_t si = 0u, igi = 0u, gi = 0u;
     for (uint32_t b = ui_band_mask_next(mask, 0u); b <= max_band; b = ui_band_mask_next(mask, b + 1u)) {
-        if (qi < qe && ui_draw_band(g->quads[qi].flags) == b) {
-            uint32_t q_end = ui_quad_band_end(g->quads, qi, qe, b);
-            draw_quads(g, cmd, psos, qi, q_end - qi, clip_cnt);
+        if (qi < qe && ui_draw_band(q_src[qi].flags) == b) {
+            uint32_t q_end = ui_quad_band_end(q_src, qi, qe, b);
+            draw_quads(g, cmd, psos, qi, q_end - qi, clip_cnt, use_fast_quads, full_sc, cur_sc);
             qi = q_end;
         }
         if (ti < te && ui_tri_band(&g->tris[ti]) == b) {
+            set_scissor_if(cmd, cur_sc, full_sc);
             uint32_t t_end = ui_tri_band_end(g->tris, ti, te, b);
             draw_simple(cmd, psos->pso[UI_PSO_TRI], ti, t_end - ti, clip_cnt);
             ti = t_end;
         }
-        if (ii < ie && ui_draw_band(g->imgs[ii].flags) == b) {
-            uint32_t i_end = ui_image_band_end(g->imgs, ii, ie, b);
-            draw_images(g, cmd, psos, ii, i_end - ii, clip_cnt);
+        if (ii < ie && ui_draw_band(i_src[ii].flags) == b) {
+            uint32_t i_end = ui_image_band_end(i_src, ii, ie, b);
+            draw_images(g, cmd, psos, ii, i_end - ii, clip_cnt, use_fast_imgs, full_sc, cur_sc);
             ii = i_end;
         }
         if (si < s_band_n && s_bands[si].band == b) {
+            set_scissor_if(cmd, cur_sc, full_sc);
             draw_simple(cmd, psos->pso[UI_PSO_STROKE], s_bands[si].first, s_bands[si].count, clip_cnt);
             si++;
         }
         if (igi < ig_band_n && ig_bands[igi].band == b) {
+            set_scissor_if(cmd, cur_sc, full_sc);
             draw_simple(cmd, psos->pso[UI_PSO_GLYPH], ig_bands[igi].first, ig_bands[igi].count, clip_cnt);
             igi++;
         }
         if (gi < g_band_n && g_bands[gi].band == b) {
+            set_scissor_if(cmd, cur_sc, full_sc);
             draw_glyphs(g, cmd, psos, g_bands[gi].first, g_bands[gi].count, clip_cnt, use_ct, ct_params);
             gi++;
         }
     }
+    set_scissor_if(cmd, cur_sc, full_sc);
 }
 
 static void prune_retired_shared(UiGpu *g) {
@@ -3287,12 +3914,17 @@ static void encode_scene_pass(
     const UiLastFrame *f, const UiPsoSet *psos
 ) {
     float clear_rgba[4];
-    fill_target_clear_rgba(g, f->theme_light, clear_rgba);
+    if (f->use_clear_fill) {
+        memcpy(clear_rgba, f->clear_fill, sizeof(clear_rgba));
+    } else {
+        fill_target_clear_rgba(g, f->theme_light, clear_rgba);
+    }
     ID3D12GraphicsCommandList_OMSetRenderTargets(cmd, 1u, &rtv, FALSE, NULL);
     ID3D12GraphicsCommandList_ClearRenderTargetView(cmd, rtv, clear_rgba, 0u, NULL);
 
     D3D12_VIEWPORT vp = { 0.0f, 0.0f, (float)g->px_w, (float)g->px_h, 0.0f, 1.0f };
     D3D12_RECT scissor = { 0, 0, (LONG)g->px_w, (LONG)g->px_h };
+    D3D12_RECT cur_sc = scissor;
     ID3D12GraphicsCommandList_RSSetViewports(cmd, 1u, &vp);
     ID3D12GraphicsCommandList_RSSetScissorRects(cmd, 1u, &scissor);
     ID3D12GraphicsCommandList_IASetPrimitiveTopology(cmd, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -3312,6 +3944,12 @@ static void encode_scene_pass(
     // route every glyph (including last_frame replays) through the custom glyph_pso.
     bool use_ct = f->ct_ready && g->atlas_ct_tex != NULL
                && (!psos->owned[UI_PSO_GLYPH] || psos->owned[UI_PSO_GLYPH_CT]);
+    bool use_fast_quads = !psos->owned[UI_PSO_QUAD] && !psos->owned[UI_PSO_VIBRANCY] && f->quads_split;
+    bool use_fast_imgs = !psos->owned[UI_PSO_IMAGE] && f->imgs_split;
+    uint32_t bq = use_fast_quads ? f->base_dq : f->base_q;
+    uint32_t oq = use_fast_quads ? f->ov_dq : f->ov_q;
+    uint32_t bi = use_fast_imgs ? f->base_di : f->base_i;
+    uint32_t oi = use_fast_imgs ? f->ov_di : f->ov_i;
 
     // Base layer, then modal overlay layer: quads -> tris -> images -> strokes -> glyphs per band.
     memset(g->drawn_img_mask, 0, sizeof(g->drawn_img_mask));
@@ -3319,20 +3957,21 @@ static void encode_scene_pass(
     shared_externals_begin(g, cmd);
     draw_layer(
         g, cmd, psos, f->base_max_band, f->base_mask,
-        0u, f->base_q, 0u, f->base_t, 0u, f->base_i,
+        0u, bq, 0u, f->base_t, 0u, bi,
         0u, f->base_s, f->base_s_bands, f->base_s_band_n,
         f->base_g + f->ov_g, f->base_ig, f->base_ig_bands, f->base_ig_band_n,
         0u, f->base_g, f->base_g_bands, f->base_g_band_n, f->clip_cnt,
-        use_ct, f->ct_params
+        use_ct, f->ct_params, use_fast_quads, use_fast_imgs, scissor, &cur_sc
     );
     draw_layer(
         g, cmd, psos, f->ov_max_band, f->ov_mask,
-        f->base_q, f->ov_q, f->base_t, f->ov_t, f->base_i, f->ov_i,
+        bq, oq, f->base_t, f->ov_t, bi, oi,
         f->base_s, f->ov_s, f->ov_s_bands, f->ov_s_band_n,
         f->base_g + f->ov_g + f->base_ig, f->ov_ig, f->ov_ig_bands, f->ov_ig_band_n,
         f->base_g, f->ov_g, f->ov_g_bands, f->ov_g_band_n, f->clip_cnt,
-        use_ct, f->ct_params
+        use_ct, f->ct_params, use_fast_quads, use_fast_imgs, scissor, &cur_sc
     );
+    set_scissor_if(cmd, &cur_sc, scissor);
     shared_externals_end(g, cmd);
 }
 
@@ -3847,6 +4486,9 @@ uint64_t ui_gpu_render(
     lf->valid = false;
     lf->theme_light = theme_light;
     lf->ct_ready = false;
+    lf->use_clear_fill = false;
+    lf->quads_split = false;
+    lf->imgs_split = false;
     lf->ct_params = 0u;
 
     // 1. Partition quads (base then overlay, band-sorted), prepending opaque sidebar backing on
@@ -3972,6 +4614,9 @@ uint64_t ui_gpu_render(
     AcquireSRWLockShared(&g->pso_mu);
     bool shader_allows_ct = (g->override_psos[UI_PSO_GLYPH] == NULL)
                          || (g->override_psos[UI_PSO_GLYPH_CT] != NULL);
+    bool shader_allows_fast_quads = (g->override_psos[UI_PSO_QUAD] == NULL)
+                                 && (g->override_psos[UI_PSO_VIBRANCY] == NULL);
+    bool shader_allows_fast_imgs  = (g->override_psos[UI_PSO_IMAGE] == NULL);
     ReleaseSRWLockShared(&g->pso_mu);
     bool ct_allowed = !g->surf.is_overlay && ct_env != 0 && shader_allows_ct
                    && (ct_env == 1 || (!g->headless && ct_os_en));
@@ -4050,7 +4695,6 @@ uint64_t ui_gpu_render(
     memcpy(slot_cpu + g->off_uni, &u, sizeof(u));
     if (qn > 0u) {
         snap_hairline_quads(g->quads, qn, kx, ky);
-        memcpy(slot_cpu + g->off_quads, g->quads, (size_t)qn * sizeof(QuadInst));
     }
     bool any_ct_glyph = false;
     if (ct_frame && (base_g + ov_g) > 0u) {
@@ -4072,6 +4716,32 @@ uint64_t ui_gpu_render(
             any_ct_glyph = b_any || o_any;
         }
     }
+    // Cull/split quads into growable draw_quads + per-piece bounds buffer (t0 + t9).
+    bool use_clear_fill = false;
+    float clear_fill[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    uint32_t base_dq = 0u, ov_dq = 0u;
+    bool allow_clear_elide = bg_opaque && shader_allows_fast_quads;
+    split_quads_for_draw(
+        g, base_q, qn, fb_cn, kx, ky, shader_allows_fast_quads, allow_clear_elide,
+        false, &base_dq, &ov_dq, &use_clear_fill, clear_fill
+    );
+    uint32_t dqn = base_dq + ov_dq;
+    UiInstSpec quad_spec = quad_inst_spec(g);
+    UiInstSpec qb_spec = qbounds_inst_spec(g);
+    if (dqn > 0u) {
+        if ((dqn > g->quad_cap[ri] && !grow_inst_ring_buf(
+                g, ri, dqn, &quad_spec, &g->quad_buf[ri], &g->quad_ptr[ri], &g->quad_cap[ri])) ||
+            (dqn > g->qbounds_cap[ri] && !grow_inst_ring_buf(
+                g, ri, dqn, &qb_spec, &g->qbounds_buf[ri], &g->qbounds_ptr[ri], &g->qbounds_cap[ri]))) {
+            uint32_t cap = g->quad_cap[ri] < g->qbounds_cap[ri] ? g->quad_cap[ri] : g->qbounds_cap[ri];
+            report_inst_short(&g->quad_short_reported, quad_spec.label, cap, dqn);
+            dqn = clamp_layer_counts(cap, &base_dq, &ov_dq);
+        }
+        if (dqn > 0u) {
+            memcpy(g->quad_ptr[ri], g->draw_quads, (size_t)dqn * sizeof(QuadInst));
+            memcpy(g->qbounds_ptr[ri], g->draw_qbounds, (size_t)dqn * sizeof(blood_f32x4));
+        }
+    }
     if (tn > 0u) {
         if (tn > g->tri_cap[ri] && !grow_inst_ring_buf(
             g, ri, tn, &tri_spec, &g->tri_buf[ri], &g->tri_ptr[ri], &g->tri_cap[ri]
@@ -4088,29 +4758,43 @@ uint64_t ui_gpu_render(
     if (sn > 0u) memcpy(slot_cpu + g->off_strokes, s_src, (size_t)sn * sizeof(StrokeInst));
     lf->base_s_band_n = collect_stroke_bands(s_src, 0u, base_s, base_max_band, lf->base_s_bands);
     lf->ov_s_band_n = collect_stroke_bands(s_src, base_s, ov_s, ov_max_band, lf->ov_s_bands);
+    uint32_t base_di = 0u, ov_di = 0u;
     if (in_n > 0u) {
-        if (in_n > g->img_cap[ri] && !grow_inst_ring_buf(
-            g, ri, in_n, &img_spec, &g->img_buf[ri], &g->img_ptr[ri], &g->img_cap[ri]
-        )) {
-            uint32_t cap = g->img_cap[ri];
-            report_inst_short(&g->image_short_reported, img_spec.label, cap, in_n);
-            in_n = clamp_layer_counts(cap, &base_i, &ov_i);
+        snap_1to1_images(g, g->imgs, in_n, kx, ky);
+    }
+    split_images_for_draw(g, base_i, in_n, fb_cn, kx, ky, shader_allows_fast_imgs, &base_di, &ov_di);
+    uint32_t din = base_di + ov_di;
+    UiInstSpec ib_spec = ibounds_inst_spec(g);
+    if (din > 0u) {
+        if ((din > g->img_cap[ri] && !grow_inst_ring_buf(
+                g, ri, din, &img_spec, &g->img_buf[ri], &g->img_ptr[ri], &g->img_cap[ri])) ||
+            (din > g->ibounds_cap[ri] && !grow_inst_ring_buf(
+                g, ri, din, &ib_spec, &g->ibounds_buf[ri], &g->ibounds_ptr[ri], &g->ibounds_cap[ri]))) {
+            uint32_t cap = g->img_cap[ri] < g->ibounds_cap[ri] ? g->img_cap[ri] : g->ibounds_cap[ri];
+            report_inst_short(&g->image_short_reported, img_spec.label, cap, din);
+            din = clamp_layer_counts(cap, &base_di, &ov_di);
         }
-        if (in_n > 0u) {
-            snap_1to1_images(g, g->imgs, in_n, kx, ky);
-            memcpy(g->img_ptr[ri], g->imgs, (size_t)in_n * sizeof(ImageInst));
+        if (din > 0u) {
+            memcpy(g->img_ptr[ri], g->draw_imgs, (size_t)din * sizeof(ImageInst));
+            memcpy(g->ibounds_ptr[ri], g->draw_ibounds, (size_t)din * sizeof(blood_f32x4));
         }
     }
 
     lf->ri = ri;
     lf->clip_cnt = cn;
+    lf->use_clear_fill = use_clear_fill;
+    memcpy(lf->clear_fill, clear_fill, sizeof(clear_fill));
+    lf->quads_split = shader_allows_fast_quads;
+    lf->imgs_split = shader_allows_fast_imgs;
     lf->base_max_band = base_max_band;
     lf->ov_max_band = ov_max_band;
     memcpy(lf->base_mask, base_mask, sizeof(base_mask));
     memcpy(lf->ov_mask, ov_mask, sizeof(ov_mask));
     lf->base_q = base_q; lf->ov_q = ov_q;
+    lf->base_dq = base_dq; lf->ov_dq = ov_dq;
     lf->base_t = base_t; lf->ov_t = ov_t;
     lf->base_i = base_i; lf->ov_i = ov_i;
+    lf->base_di = base_di; lf->ov_di = ov_di;
     lf->base_s = base_s; lf->ov_s = ov_s;
     lf->base_g = base_g; lf->ov_g = ov_g;
     lf->base_ig = base_ig; lf->ov_ig = ov_ig;
@@ -4244,6 +4928,21 @@ uint64_t ui_gpu_render(
     UiPsoSet psos = { 0 };
     uint64_t pso_gen = 0uLL;
     acquire_frame_psos(g, &psos, &pso_gen);
+    if ((psos.owned[UI_PSO_QUAD] || psos.owned[UI_PSO_VIBRANCY]) && lf->quads_split) {
+        uint32_t total_q = lf->base_q + lf->ov_q;
+        if (total_q > 0u && total_q <= g->quad_cap[lf->ri]) {
+            memcpy(g->quad_ptr[lf->ri], g->quads, (size_t)total_q * sizeof(QuadInst));
+        }
+        lf->quads_split = false;
+        lf->use_clear_fill = false;
+    }
+    if (psos.owned[UI_PSO_IMAGE] && lf->imgs_split) {
+        uint32_t total_i = lf->base_i + lf->ov_i;
+        if (total_i > 0u && total_i <= g->img_cap[lf->ri]) {
+            memcpy(g->img_ptr[lf->ri], g->imgs, (size_t)total_i * sizeof(ImageInst));
+        }
+        lf->imgs_split = false;
+    }
     encode_scene_pass(g, g->cmd, scene_rtv, lf, &psos);
 
     if (!use_offscreen) {
@@ -4634,7 +5333,23 @@ static bool ensure_offscreen_rendered(UiGpu *g, bool *out_gpu_idle) {
     UiPsoSet psos = { 0 };
     uint64_t pso_gen = 0uLL;
     acquire_frame_psos(g, &psos, &pso_gen);
-    encode_scene_pass(g, g->cmd, rtv_cpu(g, RTV_SLOT_HEADLESS), &g->last_frame, &psos);
+    UiLastFrame replay_f = g->last_frame;
+    if ((psos.owned[UI_PSO_QUAD] || psos.owned[UI_PSO_VIBRANCY]) && replay_f.quads_split) {
+        uint32_t total_q = replay_f.base_q + replay_f.ov_q;
+        if (total_q > 0u && total_q <= g->quad_cap[replay_f.ri]) {
+            memcpy(g->quad_ptr[replay_f.ri], g->quads, (size_t)total_q * sizeof(QuadInst));
+        }
+        replay_f.quads_split = false;
+        replay_f.use_clear_fill = false;
+    }
+    if (psos.owned[UI_PSO_IMAGE] && replay_f.imgs_split) {
+        uint32_t total_i = replay_f.base_i + replay_f.ov_i;
+        if (total_i > 0u && total_i <= g->img_cap[replay_f.ri]) {
+            memcpy(g->img_ptr[replay_f.ri], g->imgs, (size_t)total_i * sizeof(ImageInst));
+        }
+        replay_f.imgs_split = false;
+    }
+    encode_scene_pass(g, g->cmd, rtv_cpu(g, RTV_SLOT_HEADLESS), &replay_f, &psos);
 
     if (FAILED(ID3D12GraphicsCommandList_Close(g->cmd))) {
         g->target_state = prev_state;

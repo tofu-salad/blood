@@ -204,6 +204,12 @@ printf '#pragma once\n#include <stdint.h>\n\n' > "$body"
 for spec in \
     quad_vs:vs_6_0 \
     quad_fs:ps_6_0 \
+    quad_exact_vs:vs_6_0 \
+    quad_opaque_fs:ps_6_0 \
+    quad_fill_fs:ps_6_0 \
+    quad_shell_vs:vs_6_0 \
+    quad_shell_fs:ps_6_0 \
+    quad_gradient_fs:ps_6_0 \
     vibrancy_fs:ps_6_0 \
     tri_vs:vs_6_0 \
     tri_fs:ps_6_0 \
@@ -213,6 +219,9 @@ for spec in \
     stroke_fs:ps_6_0 \
     image_vs:vs_6_0 \
     image_fs:ps_6_0 \
+    image_split_vs:vs_6_0 \
+    image_fast_fs:ps_6_0 \
+    image_clip_fs:ps_6_0 \
     dcomp_vs:vs_6_0 \
     dcomp_fs:ps_6_0 \
     glyph_ct_vs:vs_6_0 \
